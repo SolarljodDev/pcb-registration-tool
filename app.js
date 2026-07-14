@@ -1,13 +1,18 @@
 // Application wiring: state, file loading, rendering, selection, reference
-// points, transform computation and DXF export.
+// points, transform computation and DXF/G-code export.
 (function () {
   const GCODE_EXTS = ['nc', 'gcode', 'ngc', 'tap', 'cnc', 'din'];
 
   const state = {
     layers: {
-      1: { entities: [], fileName: null, groupEl: null, visible: true, opacity: 1, kind: 'vector', program: null },
-      2: { entities: [], fileName: null, groupEl: null, visible: true, opacity: 0.55, transform: null, kind: 'vector', program: null },
+      1: { entities: [], fileName: null, fileExt: null, kind: 'vector', program: null, groupEl: null, visible: true, opacity: 1 },
+      // Layer 2 holds a batch of files (items) - one shared transform is
+      // applied to all of them. `entities` is the merged, render-ready list
+      // (each entity's id made unique and tagged with `_item` so export can
+      // regroup it back into its source file).
+      2: { items: [], entities: [], groupEl: null, visible: true, opacity: 0.55, transform: null },
     },
+    nextLayer2ItemId: 1,
     refPoints: [],
     nextRefId: 1,
     selected: null,
@@ -18,6 +23,10 @@
   let isPanning = false, panStart = null, dragged = false;
 
   function $(id) { return document.getElementById(id); }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  }
 
   function init() {
     state.layers[1].groupEl = $('layer1-group');
@@ -32,55 +41,57 @@
     updateEmptyHint();
     renderRefTable();
     updateTransformBadge();
+    renderLayer2List();
     updateExportLabel();
   }
 
-  // ---------------- file loading ----------------
-  function wireFileInputs() {
-    $('file1').addEventListener('change', e => { if (e.target.files[0]) loadFileIntoLayer(e.target.files[0], 1); });
-    $('file2').addEventListener('change', e => { if (e.target.files[0]) loadFileIntoLayer(e.target.files[0], 2); });
+  // ---------------- file parsing ----------------
+  function parseFileText(fileName, text) {
+    const ext = (fileName.split('.').pop() || '').toLowerCase();
+    if (ext === 'dxf') return { ext, kind: 'vector', entities: TC.dxf.parse(text), program: null };
+    if (ext === 'svg') return { ext, kind: 'vector', entities: TC.svg.parse(text), program: null };
+    if (GCODE_EXTS.includes(ext)) {
+      const g = TC.gcode.parse(text);
+      return { ext, kind: 'gcode', entities: g.entities, program: g.program };
+    }
+    throw new Error('Поддерживаются файлы .dxf, .svg, а также готовые УП: .' + GCODE_EXTS.join(', .'));
   }
 
-  function loadFileIntoLayer(file, layerNum) {
+  // ---------------- file loading: layer 1 (single file, replaces) ----------------
+  function wireFileInputs() {
+    $('file1-btn').addEventListener('click', () => $('file1').click());
+    $('file2-btn').addEventListener('click', () => $('file2').click());
+    $('file1').addEventListener('change', e => {
+      const file = e.target.files[0];
+      e.target.value = ''; // clears the browser's memory of the selection, so
+      // picking the *same* file again still fires 'change' and reloads it.
+      if (file) loadFileIntoLayer1(file);
+    });
+    $('file2').addEventListener('change', e => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      if (files.length) addFilesToLayer2(files);
+    });
+  }
+
+  function loadFileIntoLayer1(file) {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const text = reader.result;
-        const ext = (file.name.split('.').pop() || '').toLowerCase();
-        let entities, kind = 'vector', program = null;
-        if (ext === 'dxf') entities = TC.dxf.parse(text);
-        else if (ext === 'svg') entities = TC.svg.parse(text);
-        else if (GCODE_EXTS.includes(ext)) {
-          const g = TC.gcode.parse(text);
-          entities = g.entities;
-          program = g.program;
-          kind = 'gcode';
-        } else {
-          throw new Error('Поддерживаются файлы .dxf, .svg, а также готовые УП: .' + GCODE_EXTS.join(', .'));
-        }
-
-        const st = state.layers[layerNum];
-        st.entities = entities;
+        const parsed = parseFileText(file.name, reader.result);
+        const st = state.layers[1];
+        st.entities = parsed.entities;
         st.fileName = file.name;
-        st.fileExt = ext;
-        st.kind = kind;
-        st.program = program;
-        if (layerNum === 2) { st.transform = null; state.transformResult = null; $('transform-result').innerHTML = ''; }
-        $('file' + layerNum + '-name').textContent = file.name + (kind === 'gcode' ? ' (УП)' : '') + (entities.length ? '' : ' (объекты не найдены)');
-        $('count' + layerNum).textContent = entities.length + ' объектов';
+        st.fileExt = parsed.ext;
+        st.kind = parsed.kind;
+        st.program = parsed.program;
+        $('file1-name').textContent = file.name + (parsed.kind === 'gcode' ? ' (УП)' : '') + (parsed.entities.length ? '' : ' (объекты не найдены)');
+        $('count1').textContent = parsed.entities.length + ' объектов';
 
-        renderLayer(layerNum);
+        renderLayer(1);
         clearSelection();
         updateEmptyHint();
         updateTransformBadge();
-        $('btn-export').disabled = state.layers[2].entities.length === 0;
-        if (layerNum === 2) updateExportLabel();
-
-        if (layerNum === 2 && entities.length && state.layers[1].opacity === 1) {
-          state.layers[1].opacity = 0.4;
-          $('opacity1').value = '0.4';
-          applyLayerVisualState(1);
-        }
         zoomToFitAll();
       } catch (err) {
         alert('Ошибка чтения файла «' + file.name + '»: ' + err.message);
@@ -88,6 +99,111 @@
     };
     reader.onerror = () => alert('Не удалось прочитать файл ' + file.name);
     reader.readAsText(file);
+  }
+
+  // ---------------- file loading: layer 2 (batch, appends / updates by name) ----------------
+  function addFilesToLayer2(files) {
+    let remaining = files.length;
+    if (!remaining) return;
+    files.forEach(file => {
+      const reader = new FileReader();
+      const done = () => { remaining--; if (remaining === 0) finishLayer2Batch(); };
+      reader.onload = () => {
+        try {
+          const parsed = parseFileText(file.name, reader.result);
+          upsertLayer2Item(file.name, parsed);
+        } catch (err) {
+          alert('Ошибка чтения файла «' + file.name + '»: ' + err.message);
+        }
+        done();
+      };
+      reader.onerror = () => { alert('Не удалось прочитать файл ' + file.name); done(); };
+      reader.readAsText(file);
+    });
+  }
+
+  // Re-selecting a file with a name already in the batch updates it in place
+  // (re-parses fresh content) instead of adding a duplicate entry.
+  function upsertLayer2Item(fileName, parsed) {
+    const st = state.layers[2];
+    let item = st.items.find(it => it.fileName === fileName);
+    if (!item) {
+      item = { itemId: state.nextLayer2ItemId++, fileName };
+      st.items.push(item);
+    }
+    item.fileExt = parsed.ext;
+    item.kind = parsed.kind;
+    item.entities = parsed.entities;
+    item.program = parsed.program;
+  }
+
+  function finishLayer2Batch() {
+    rebuildLayer2Entities();
+    renderLayer2List();
+    renderLayer(2);
+    clearSelection();
+    updateEmptyHint();
+    updateTransformBadge();
+    updateExportLabel();
+    $('btn-export').disabled = state.layers[2].items.length === 0;
+
+    if (state.layers[2].entities.length && state.layers[1].opacity === 1) {
+      state.layers[1].opacity = 0.4;
+      $('opacity1').value = '0.4';
+      applyLayerVisualState(1);
+    }
+    zoomToFitAll();
+  }
+
+  // Flattens all layer-2 items' entities into one render-ready list with
+  // globally unique ids, each tagged with the source item for export grouping.
+  // Note: this does NOT touch state.layers[2].transform - adding/removing
+  // files from the batch keeps an already-computed registration intact.
+  function rebuildLayer2Entities() {
+    const st = state.layers[2];
+    let nextId = 1;
+    const merged = [];
+    for (const item of st.items) {
+      for (const e of item.entities) merged.push({ ...e, id: nextId++, _item: item.itemId });
+    }
+    st.entities = merged;
+  }
+
+  function removeLayer2Item(itemId) {
+    const st = state.layers[2];
+    st.items = st.items.filter(it => it.itemId !== itemId);
+    rebuildLayer2Entities();
+    renderLayer2List();
+    renderLayer(2);
+    clearSelection();
+    updateEmptyHint();
+    updateExportLabel();
+    $('btn-export').disabled = st.items.length === 0;
+    zoomToFitAll();
+  }
+
+  function renderLayer2List() {
+    const box = $('file2-list');
+    const st = state.layers[2];
+    if (!st.items.length) {
+      box.innerHTML = '<div class="file-name">Файлы не выбраны</div>';
+      $('count2').textContent = '0 объектов';
+      return;
+    }
+    box.innerHTML = '';
+    let totalEntities = 0;
+    st.items.forEach(item => {
+      totalEntities += item.entities.length;
+      const row = document.createElement('div');
+      row.className = 'file-list-row';
+      row.innerHTML =
+        `<span class="file-list-name" title="${escapeHtml(item.fileName)}">${escapeHtml(item.fileName)}</span>` +
+        `<span class="badge">${item.kind === 'gcode' ? 'УП' : item.fileExt.toUpperCase()}</span>` +
+        `<button type="button" class="rm-btn" title="Убрать файл">✕</button>`;
+      row.querySelector('.rm-btn').addEventListener('click', () => removeLayer2Item(item.itemId));
+      box.appendChild(row);
+    });
+    $('count2').textContent = totalEntities + ' объектов, файлов: ' + st.items.length;
   }
 
   // ---------------- rendering ----------------
@@ -317,7 +433,7 @@
     applyLayerVisualState(2);
     renderTransformResult(fit);
     updateTransformBadge();
-    $('btn-export').disabled = state.layers[2].entities.length === 0;
+    $('btn-export').disabled = state.layers[2].items.length === 0;
   }
 
   function renderTransformResult(fit) {
@@ -366,7 +482,12 @@
     const st = state.layers[2];
     const btn = $('btn-export');
     const hint = $('export-hint');
-    if (st.kind === 'gcode') {
+    const n = st.items.length;
+    if (n > 1) {
+      btn.textContent = `Скачать преобразованные файлы (${n})`;
+      hint.textContent = 'Каждый файл слоя 2 экспортируется отдельно (в своём исходном формате — DXF или УП) с одним и тем же ' +
+        'применённым преобразованием. Браузер может спросить разрешения на скачивание нескольких файлов подряд.';
+    } else if (n === 1 && st.items[0].kind === 'gcode') {
       btn.textContent = 'Скачать преобразованную УП (слой 2)';
       hint.textContent = 'Экспортируется исходный G-code слоя 2 с применённым преобразованием к координатам X/Y всех перемещений, дуг (G2/G3) и циклов сверления — остальные команды (F, S, M, Z, комментарии) не изменяются.';
     } else {
@@ -378,17 +499,25 @@
   function wireExportUI() {
     $('btn-export').addEventListener('click', () => {
       const st = state.layers[2];
-      if (!st.entities.length) return;
-      const baseName = (st.fileName || 'layer2').replace(/\.[^.]+$/, '');
+      if (!st.items.length) return;
       const t = st.transform;
-      if (st.kind === 'gcode') {
-        const text = TC.gcodeWriter.generate(st.program, t);
-        TC.gcodeWriter.download(text, baseName + '_transformed.' + (st.fileExt || 'nc'));
-      } else {
-        const outEntities = t ? st.entities.map(e => TC.geo.transformEntity(t, e)) : st.entities;
-        TC.dxfWriter.download(outEntities, baseName + '_transformed.dxf');
-      }
+      st.items.forEach((item, idx) => {
+        const run = () => downloadLayer2Item(item, t);
+        if (idx === 0) run(); else setTimeout(run, idx * 300);
+      });
     });
+  }
+
+  function downloadLayer2Item(item, t) {
+    const baseName = (item.fileName || 'layer2').replace(/\.[^.]+$/, '');
+    if (item.kind === 'gcode') {
+      const text = TC.gcodeWriter.generate(item.program, t);
+      TC.gcodeWriter.download(text, baseName + '_transformed.' + (item.fileExt || 'nc'));
+    } else {
+      const itemEntities = state.layers[2].entities.filter(e => e._item === item.itemId);
+      const outEntities = t ? itemEntities.map(e => TC.geo.transformEntity(t, e)) : itemEntities;
+      TC.dxfWriter.download(outEntities, baseName + '_transformed.dxf');
+    }
   }
 
   // ---------------- drag & drop ----------------
@@ -398,10 +527,12 @@
     ['dragleave', 'drop'].forEach(evt => stage.addEventListener(evt, () => stage.classList.remove('dragover')));
     stage.addEventListener('drop', e => {
       e.preventDefault();
-      const file = e.dataTransfer.files[0];
-      if (!file) return;
-      const layerNum = state.layers[1].entities.length === 0 ? 1 : 2;
-      loadFileIntoLayer(file, layerNum);
+      const files = Array.from(e.dataTransfer.files || []);
+      if (!files.length) return;
+      if (state.layers[1].entities.length === 0) {
+        loadFileIntoLayer1(files.shift());
+      }
+      if (files.length) addFilesToLayer2(files);
     });
   }
 

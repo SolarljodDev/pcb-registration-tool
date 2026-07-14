@@ -18,7 +18,8 @@
       <details class="panel" open>
         <summary><span><span class="swatch layer1"></span> Слой 1 — базовая сторона</span></summary>
         <div class="panel-body">
-          <input type="file" id="file1" accept=".dxf,.svg,.nc,.gcode,.ngc,.tap,.cnc,.din">
+          <button type="button" id="file1-btn" style="width:100%;">Выбрать файл…</button>
+          <input type="file" id="file1" class="file-input-native" accept=".dxf,.svg,.nc,.gcode,.ngc,.tap,.cnc,.din">
           <div class="file-name" id="file1-name">Файл не выбран</div>
           <div class="row between" style="margin-top:6px;">
             <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="visible1" checked> показывать</label>
@@ -32,8 +33,9 @@
       <details class="panel" open>
         <summary><span><span class="swatch layer2"></span> Слой 2 — после переворота</span></summary>
         <div class="panel-body">
-          <input type="file" id="file2" accept=".dxf,.svg,.nc,.gcode,.ngc,.tap,.cnc,.din">
-          <div class="file-name" id="file2-name">Файл не выбран</div>
+          <button type="button" id="file2-btn" style="width:100%;">+ Добавить файл(ы)…</button>
+          <input type="file" id="file2" class="file-input-native" accept=".dxf,.svg,.nc,.gcode,.ngc,.tap,.cnc,.din" multiple>
+          <div class="file-list" id="file2-list"><div class="file-name">Файлы не выбраны</div></div>
           <div class="row between" style="margin-top:6px;">
             <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="visible2" checked> показывать</label>
             <span class="badge" id="count2">0 объектов</span>
@@ -43,6 +45,7 @@
           <div class="row" style="margin-top:6px;">
             <span class="badge" id="transform-badge">преобразование не рассчитано</span>
           </div>
+          <div class="hint">Можно выбрать сразу несколько файлов (или перетащить их на холст) — ко всем будет применено одно и то же преобразование.</div>
         </div>
       </details>
 
@@ -107,7 +110,7 @@
           <g id="markers-group"></g>
         </g>
       </svg>
-      <div class="empty-hint" id="empty-hint">Загрузите DXF, SVG или готовую УП (.nc/.gcode) слоя 1, чтобы начать<br>(файл можно перетащить прямо сюда)</div>
+      <div class="empty-hint" id="empty-hint">Загрузите DXF, SVG или готовую УП (.nc/.gcode) слоя 1, чтобы начать<br>(файлы можно перетащить прямо сюда, в слой 2 — сразу несколько)</div>
       <div id="legend">
         <div class="row"><span class="swatch layer1"></span> слой 1 (базовая сторона)</div>
         <div class="row"><span class="swatch layer2"></span> слой 2 (после переворота)</div>
