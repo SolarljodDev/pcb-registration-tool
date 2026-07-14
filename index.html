@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Transformer of Coordinates — совмещение сторон платы</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>Transformer of Coordinates</h1>
+    <span class="subtitle">визуализация DXF/SVG · реперные точки · коррекция переворота платы</span>
+  </header>
+  <div id="main">
+    <aside id="sidebar">
+
+      <details class="panel" open>
+        <summary><span><span class="swatch layer1"></span> Слой 1 — базовая сторона</span></summary>
+        <div class="panel-body">
+          <input type="file" id="file1" accept=".dxf,.svg">
+          <div class="file-name" id="file1-name">Файл не выбран</div>
+          <div class="row between" style="margin-top:6px;">
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="visible1" checked> показывать</label>
+            <span class="badge" id="count1">0 объектов</span>
+          </div>
+          <label>Прозрачность</label>
+          <input type="range" id="opacity1" min="0.05" max="1" step="0.05" value="1">
+        </div>
+      </details>
+
+      <details class="panel" open>
+        <summary><span><span class="swatch layer2"></span> Слой 2 — после переворота</span></summary>
+        <div class="panel-body">
+          <input type="file" id="file2" accept=".dxf,.svg">
+          <div class="file-name" id="file2-name">Файл не выбран</div>
+          <div class="row between" style="margin-top:6px;">
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="visible2" checked> показывать</label>
+            <span class="badge" id="count2">0 объектов</span>
+          </div>
+          <label>Прозрачность</label>
+          <input type="range" id="opacity2" min="0.05" max="1" step="0.05" value="0.55">
+          <div class="row" style="margin-top:6px;">
+            <span class="badge" id="transform-badge">преобразование не рассчитано</span>
+          </div>
+        </div>
+      </details>
+
+      <details class="panel" open>
+        <summary>Клик по фигуре</summary>
+        <div class="panel-body">
+          <div class="selection-info" id="selection-info">Кликните по замкнутой фигуре (окружность, дуга, контур) на чертеже — программа вычислит её центр.</div>
+          <div class="row" style="margin-top:8px;">
+            <button id="btn-add-ref" class="primary" disabled>Добавить как реперную точку</button>
+          </div>
+        </div>
+      </details>
+
+      <details class="panel" open>
+        <summary>Реперные точки</summary>
+        <div class="panel-body">
+          <table id="ref-table">
+            <thead>
+              <tr><th>#</th><th>Ном. X</th><th>Ном. Y</th><th>Факт X</th><th>Факт Y</th><th></th></tr>
+            </thead>
+            <tbody id="ref-tbody"></tbody>
+          </table>
+          <div class="row" style="margin-top:6px;">
+            <button id="btn-add-manual">+ добавить вручную</button>
+          </div>
+          <div class="hint">
+            Номинальные X/Y — координаты реперной точки из чертежа (клик по фигуре). Факт. X/Y — координаты этой же точки,
+            измеренные фрезой на станке после переворота и закрепления платы. Для однозначного расчёта аффинного
+            преобразования (поворот + смещение + масштаб/сдвиг по осям, 6 параметров) достаточно
+            <b>3 точек</b>, не лежащих на одной прямой. Точки 4 и далее не обязательны, но усредняют ошибку измерения (МНК).
+          </div>
+          <div class="hint" id="ref-count-hint"></div>
+        </div>
+      </details>
+
+      <details class="panel" open>
+        <summary>Преобразование</summary>
+        <div class="panel-body">
+          <div class="row">
+            <button id="btn-compute" class="primary">Рассчитать преобразование</button>
+            <button id="btn-reset-transform">Сбросить</button>
+          </div>
+          <div id="transform-result" style="margin-top:8px;"></div>
+        </div>
+      </details>
+
+      <details class="panel" open>
+        <summary>Экспорт</summary>
+        <div class="panel-body">
+          <button id="btn-export" class="primary" disabled style="width:100%;">Скачать преобразованный DXF (слой 2)</button>
+          <div class="hint">Экспортируются геометрические объекты слоя 2 с применённым преобразованием (или в исходном виде, если преобразование ещё не рассчитано).</div>
+        </div>
+      </details>
+
+    </aside>
+
+    <div id="viewport-container">
+      <svg id="stage">
+        <g id="world">
+          <g id="layer1-group" class="tc-layer layer1" data-file-layer="1"></g>
+          <g id="layer2-group" class="tc-layer layer2" data-file-layer="2"></g>
+          <g id="markers-group"></g>
+        </g>
+      </svg>
+      <div class="empty-hint" id="empty-hint">Загрузите DXF или SVG слоя 1, чтобы начать<br>(файл можно перетащить прямо сюда)</div>
+      <div id="legend">
+        <div class="row"><span class="swatch layer1"></span> слой 1 (базовая сторона)</div>
+        <div class="row"><span class="swatch layer2"></span> слой 2 (после переворота)</div>
+      </div>
+      <div id="toolbar">
+        <button id="btn-zoom-fit" title="Показать всё">⤢ Вписать</button>
+        <button id="btn-zoom-in" title="Приблизить">+</button>
+        <button id="btn-zoom-out" title="Отдалить">−</button>
+      </div>
+      <div id="statusbar">
+        <span id="status-coords">X: — &nbsp; Y: —</span>
+        <span id="status-zoom">Масштаб: —</span>
+        <span id="status-hint">Колесо — зум, перетаскивание — панорама, клик по фигуре — выбор</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="geometry.js"></script>
+<script src="dxf-parser.js"></script>
+<script src="dxf-writer.js"></script>
+<script src="svg-parser.js"></script>
+<script src="render.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
