@@ -15,6 +15,7 @@
     nextLayer2ItemId: 1,
     refPoints: [],
     nextRefId: 1,
+    selectedRefId: null,
     selected: null,
     transformResult: null,
   };
@@ -368,8 +369,19 @@
 
   function removeRefPoint(id) {
     state.refPoints = state.refPoints.filter(p => p.id !== id);
+    if (state.selectedRefId === id) state.selectedRefId = null;
     renderRefTable();
     renderNominalMarkers();
+    updateOffsetButtonState();
+  }
+
+  function selectRefPoint(id) {
+    state.selectedRefId = id;
+    document.querySelectorAll('#ref-tbody tr').forEach(tr => {
+      tr.classList.toggle('row-selected', Number(tr.dataset.refId) === id);
+    });
+    renderRefHighlight();
+    updateOffsetButtonState();
   }
 
   function renderRefTable() {
@@ -377,6 +389,8 @@
     tbody.innerHTML = '';
     state.refPoints.forEach((rp, idx) => {
       const tr = document.createElement('tr');
+      tr.dataset.refId = rp.id;
+      if (rp.id === state.selectedRefId) tr.classList.add('row-selected');
       const cell = (field, val) => `<td><input type="number" step="any" data-field="${field}" value="${val == null ? '' : val}"></td>`;
       tr.innerHTML = `<td>${idx + 1}</td>` + cell('nomX', rp.nomX) + cell('nomY', rp.nomY) + cell('measX', rp.measX) + cell('measY', rp.measY) +
         `<td><button class="rm-btn" title="Удалить точку">✕</button></td>`;
@@ -385,9 +399,14 @@
           const v = inp.value === '' ? null : parseFloat(inp.value);
           rp[inp.dataset.field] = Number.isNaN(v) ? null : v;
           if (inp.dataset.field === 'nomX' || inp.dataset.field === 'nomY') renderNominalMarkers();
+          if (rp.id === state.selectedRefId) updateOffsetButtonState();
         });
       });
-      tr.querySelector('.rm-btn').addEventListener('click', () => removeRefPoint(rp.id));
+      tr.querySelector('.rm-btn').addEventListener('click', e => { e.stopPropagation(); removeRefPoint(rp.id); });
+      tr.addEventListener('click', e => {
+        if (e.target.closest('.rm-btn')) return;
+        selectRefPoint(rp.id);
+      });
       tbody.appendChild(tr);
     });
     const hint = $('ref-count-hint');
@@ -400,9 +419,19 @@
   function renderNominalMarkers() {
     const markers = $('markers-group');
     markers.querySelectorAll('.tc-marker.nominal').forEach(m => m.remove());
-    for (const rp of state.refPoints) {
-      if (rp.nomX == null || rp.nomY == null) continue;
-      markers.appendChild(TC.render.createMarker(rp.nomX, rp.nomY, 'nominal'));
+    state.refPoints.forEach((rp, idx) => {
+      if (rp.nomX == null || rp.nomY == null) return;
+      markers.appendChild(TC.render.createMarker(rp.nomX, rp.nomY, 'nominal', idx + 1));
+    });
+    renderRefHighlight();
+  }
+
+  function renderRefHighlight() {
+    const markers = $('markers-group');
+    markers.querySelectorAll('.tc-marker.ref-point').forEach(m => m.remove());
+    const rp = state.refPoints.find(p => p.id === state.selectedRefId);
+    if (rp && rp.nomX != null && rp.nomY != null) {
+      markers.appendChild(TC.render.createHighlightRing(rp.nomX, rp.nomY));
     }
   }
 
@@ -410,6 +439,7 @@
   function wireTransformUI() {
     $('btn-compute').addEventListener('click', computeTransform);
     $('btn-reset-transform').addEventListener('click', resetTransform);
+    $('btn-offset-only').addEventListener('click', computeOffsetOnly);
   }
 
   function computeTransform() {
@@ -428,6 +458,28 @@
       resultEl.innerHTML = `<div class="hint error">${err.message}</div>`;
       return;
     }
+    applyFit(fit);
+  }
+
+  // Pure X/Y offset from the single ref point currently selected in the
+  // table (click a row to select) - no rotation/scale/shear, just translation.
+  function computeOffsetOnly() {
+    const rp = state.refPoints.find(p => p.id === state.selectedRefId);
+    const resultEl = $('transform-result');
+    if (!rp || rp.nomX == null || rp.nomY == null || rp.measX == null || rp.measY == null) {
+      resultEl.innerHTML = `<div class="hint error">Выберите (кликом по строке) точку с заполненными ном. и факт. координатами.</div>`;
+      return;
+    }
+    const t = { a: 1, b: 0, c: 0, d: 1, tx: rp.measX - rp.nomX, ty: rp.measY - rp.nomY };
+    const fit = {
+      t, mode: 'offset',
+      residuals: [{ index: 0, dx: 0, dy: 0, dist: 0 }],
+      rms: 0,
+    };
+    applyFit(fit);
+  }
+
+  function applyFit(fit) {
     state.transformResult = fit;
     state.layers[2].transform = fit.t;
     applyLayerVisualState(2);
@@ -436,10 +488,16 @@
     $('btn-export').disabled = state.layers[2].items.length === 0;
   }
 
+  function updateOffsetButtonState() {
+    const rp = state.refPoints.find(p => p.id === state.selectedRefId);
+    $('btn-offset-only').disabled = !(rp && rp.nomX != null && rp.nomY != null && rp.measX != null && rp.measY != null);
+  }
+
   function renderTransformResult(fit) {
     const dec = TC.geo.decompose(fit.t);
     const resultEl = $('transform-result');
-    let html = `<div class="matrix-display">x' = ${fit.t.a.toFixed(6)}·x + ${fit.t.b.toFixed(6)}·y + ${fit.t.tx.toFixed(4)}\ny' = ${fit.t.c.toFixed(6)}·x + ${fit.t.d.toFixed(6)}·y + ${fit.t.ty.toFixed(4)}</div>`;
+    let html = fit.mode === 'offset' ? `<div class="hint">Простое смещение по одной точке (поворот/масштаб не применяются).</div>` : '';
+    html += `<div class="matrix-display">x' = ${fit.t.a.toFixed(6)}·x + ${fit.t.b.toFixed(6)}·y + ${fit.t.tx.toFixed(4)}\ny' = ${fit.t.c.toFixed(6)}·x + ${fit.t.d.toFixed(6)}·y + ${fit.t.ty.toFixed(4)}</div>`;
     html += `<div class="hint" style="margin-top:6px;">`;
     html += `Смещение: (${dec.translation.x.toFixed(4)}, ${dec.translation.y.toFixed(4)})<br>`;
     html += `Поворот: ${dec.rotationDeg.toFixed(3)}°<br>`;
@@ -447,7 +505,7 @@
       ? `Масштаб: ${dec.scaleMajor.toFixed(5)} (одинаковый по осям, без сдвига)<br>`
       : `Растяжение: ${dec.scaleMajor.toFixed(5)} / ${dec.scaleMinor.toFixed(5)} по осям под ${dec.majorAxisAngleDeg.toFixed(2)}° ` +
         `(неравномерное — обнаружен сдвиг из-за кривизны станка/перекоса закрепления)<br>`;
-    if (dec.isReflection) html += `<span style="color:var(--danger)">Обнаружено зеркальное отражение — проверьте, не перепутан ли порядок/сторона точек.</span><br>`;
+    if (dec.isReflection) html += `<span style="color:var(--accent2)">Обнаружено зеркальное отражение — это ожидаемо при перевороте платы; если оно не задумано, проверьте порядок/сторону точек.</span><br>`;
     html += `СКО невязки (качество совпадения): ${fit.rms.toFixed(5)}`;
     html += `</div>`;
     html += `<table style="margin-top:6px;"><thead><tr><th>#</th><th>Δx</th><th>Δy</th><th>Δ</th></tr></thead><tbody>`;

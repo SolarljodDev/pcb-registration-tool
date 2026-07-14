@@ -121,6 +121,13 @@ table .rm-btn { background: none; border: none; color: var(--danger); cursor: po
 .tc-marker line, .tc-marker circle { stroke: currentColor; stroke-width: 1.5; }
 .tc-marker.nominal { color: #51cf66; }
 .tc-marker.ref-point { color: #ff6bd6; }
+.tc-marker.ref-point circle { stroke-width: 2.5; animation: tc-pulse 1s ease-in-out infinite alternate; }
+.tc-marker-label { fill: currentColor; font-size: 3.4px; font-family: ui-monospace, Consolas, monospace; }
+
+@keyframes tc-pulse { from { opacity: 1; } to { opacity: 0.2; } }
+
+#ref-table tbody tr { cursor: pointer; }
+#ref-table tbody tr.row-selected { background: rgba(255, 107, 214, 0.12); }
 
 #toolbar {
   position: absolute; top: 10px; right: 10px; display: flex; gap: 6px;

@@ -178,12 +178,29 @@ TC.render = (function () {
     return g;
   }
 
-  function createMarker(x, y, cls) {
+  function createMarker(x, y, cls, label) {
     const g = el('g', { class: 'tc-marker ' + (cls || ''), 'pointer-events': 'none' });
     const s = 3;
     g.appendChild(el('line', { x1: x - s, y1: y, x2: x + s, y2: y, 'vector-effect': 'non-scaling-stroke' }));
     g.appendChild(el('line', { x1: x, y1: y - s, x2: x, y2: y + s, 'vector-effect': 'non-scaling-stroke' }));
     g.appendChild(el('circle', { cx: x, cy: y, r: s * 0.6, fill: 'none', 'vector-effect': 'non-scaling-stroke' }));
+    if (label != null) {
+      // World coords are y-up and the viewport applies a y-flip - counter it
+      // locally so the digit reads right-side up instead of mirrored.
+      const lg = el('g', { transform: `translate(${x + s * 1.3} ${y + s * 1.3}) scale(1,-1)` });
+      const t = el('text', { x: 0, y: 0, class: 'tc-marker-label' });
+      t.textContent = String(label);
+      lg.appendChild(t);
+      g.appendChild(lg);
+    }
+    return g;
+  }
+
+  // A larger pulsing ring used to highlight the reference point currently
+  // selected in the ref-points table (click a row to select it).
+  function createHighlightRing(x, y) {
+    const g = el('g', { class: 'tc-marker ref-point', 'pointer-events': 'none' });
+    g.appendChild(el('circle', { cx: x, cy: y, r: 5, fill: 'none', 'vector-effect': 'non-scaling-stroke' }));
     return g;
   }
 
@@ -225,5 +242,5 @@ TC.render = (function () {
     return { zoomAt, pan, fit, screenToWorld, getLocalPoint, get zoom() { return zoom; } };
   }
 
-  return { entityBBox, unionBBox, computeEntityCenter, buildEntityGroup, createMarker, createViewport, NS };
+  return { entityBBox, unionBBox, computeEntityCenter, buildEntityGroup, createMarker, createHighlightRing, createViewport, NS };
 })();
