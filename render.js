@@ -126,7 +126,9 @@ TC.render = (function () {
     }
 
     if (entity.type === 'line') {
-      const line = el('line', { x1: entity.x1, y1: entity.y1, x2: entity.x2, y2: entity.y2, ...strokeAttrs, 'pointer-events': 'none' });
+      const lineAttrs = { x1: entity.x1, y1: entity.y1, x2: entity.x2, y2: entity.y2, ...strokeAttrs, 'pointer-events': 'none' };
+      if (entity.rapid) lineAttrs['stroke-dasharray'] = '3 2';
+      const line = el('line', lineAttrs);
       addHitStroke(line);
       g.appendChild(line);
     } else if (entity.type === 'circle') {

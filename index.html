@@ -10,7 +10,7 @@
 <div id="app">
   <header>
     <h1>Transformer of Coordinates</h1>
-    <span class="subtitle">визуализация DXF/SVG · реперные точки · коррекция переворота платы</span>
+    <span class="subtitle">визуализация DXF/SVG/G-code · реперные точки · коррекция переворота платы</span>
   </header>
   <div id="main">
     <aside id="sidebar">
@@ -18,7 +18,7 @@
       <details class="panel" open>
         <summary><span><span class="swatch layer1"></span> Слой 1 — базовая сторона</span></summary>
         <div class="panel-body">
-          <input type="file" id="file1" accept=".dxf,.svg">
+          <input type="file" id="file1" accept=".dxf,.svg,.nc,.gcode,.ngc,.tap,.cnc,.din">
           <div class="file-name" id="file1-name">Файл не выбран</div>
           <div class="row between" style="margin-top:6px;">
             <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="visible1" checked> показывать</label>
@@ -32,7 +32,7 @@
       <details class="panel" open>
         <summary><span><span class="swatch layer2"></span> Слой 2 — после переворота</span></summary>
         <div class="panel-body">
-          <input type="file" id="file2" accept=".dxf,.svg">
+          <input type="file" id="file2" accept=".dxf,.svg,.nc,.gcode,.ngc,.tap,.cnc,.din">
           <div class="file-name" id="file2-name">Файл не выбран</div>
           <div class="row between" style="margin-top:6px;">
             <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="visible2" checked> показывать</label>
@@ -93,7 +93,7 @@
         <summary>Экспорт</summary>
         <div class="panel-body">
           <button id="btn-export" class="primary" disabled style="width:100%;">Скачать преобразованный DXF (слой 2)</button>
-          <div class="hint">Экспортируются геометрические объекты слоя 2 с применённым преобразованием (или в исходном виде, если преобразование ещё не рассчитано).</div>
+          <div class="hint" id="export-hint">Экспортируются геометрические объекты слоя 2 с применённым преобразованием (или в исходном виде, если преобразование ещё не рассчитано).</div>
         </div>
       </details>
 
@@ -107,7 +107,7 @@
           <g id="markers-group"></g>
         </g>
       </svg>
-      <div class="empty-hint" id="empty-hint">Загрузите DXF или SVG слоя 1, чтобы начать<br>(файл можно перетащить прямо сюда)</div>
+      <div class="empty-hint" id="empty-hint">Загрузите DXF, SVG или готовую УП (.nc/.gcode) слоя 1, чтобы начать<br>(файл можно перетащить прямо сюда)</div>
       <div id="legend">
         <div class="row"><span class="swatch layer1"></span> слой 1 (базовая сторона)</div>
         <div class="row"><span class="swatch layer2"></span> слой 2 (после переворота)</div>
@@ -130,6 +130,8 @@
 <script src="dxf-parser.js"></script>
 <script src="dxf-writer.js"></script>
 <script src="svg-parser.js"></script>
+<script src="gcode-parser.js"></script>
+<script src="gcode-writer.js"></script>
 <script src="render.js"></script>
 <script src="app.js"></script>
 </body>

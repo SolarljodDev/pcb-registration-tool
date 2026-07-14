@@ -1,10 +1,12 @@
 // Application wiring: state, file loading, rendering, selection, reference
 // points, transform computation and DXF export.
 (function () {
+  const GCODE_EXTS = ['nc', 'gcode', 'ngc', 'tap', 'cnc', 'din'];
+
   const state = {
     layers: {
-      1: { entities: [], fileName: null, groupEl: null, visible: true, opacity: 1 },
-      2: { entities: [], fileName: null, groupEl: null, visible: true, opacity: 0.55, transform: null },
+      1: { entities: [], fileName: null, groupEl: null, visible: true, opacity: 1, kind: 'vector', program: null },
+      2: { entities: [], fileName: null, groupEl: null, visible: true, opacity: 0.55, transform: null, kind: 'vector', program: null },
     },
     refPoints: [],
     nextRefId: 1,
@@ -30,6 +32,7 @@
     updateEmptyHint();
     renderRefTable();
     updateTransformBadge();
+    updateExportLabel();
   }
 
   // ---------------- file loading ----------------
@@ -44,16 +47,26 @@
       try {
         const text = reader.result;
         const ext = (file.name.split('.').pop() || '').toLowerCase();
-        let entities;
+        let entities, kind = 'vector', program = null;
         if (ext === 'dxf') entities = TC.dxf.parse(text);
         else if (ext === 'svg') entities = TC.svg.parse(text);
-        else throw new Error('Поддерживаются только файлы .dxf и .svg');
+        else if (GCODE_EXTS.includes(ext)) {
+          const g = TC.gcode.parse(text);
+          entities = g.entities;
+          program = g.program;
+          kind = 'gcode';
+        } else {
+          throw new Error('Поддерживаются файлы .dxf, .svg, а также готовые УП: .' + GCODE_EXTS.join(', .'));
+        }
 
         const st = state.layers[layerNum];
         st.entities = entities;
         st.fileName = file.name;
+        st.fileExt = ext;
+        st.kind = kind;
+        st.program = program;
         if (layerNum === 2) { st.transform = null; state.transformResult = null; $('transform-result').innerHTML = ''; }
-        $('file' + layerNum + '-name').textContent = file.name + (entities.length ? '' : ' (объекты не найдены)');
+        $('file' + layerNum + '-name').textContent = file.name + (kind === 'gcode' ? ' (УП)' : '') + (entities.length ? '' : ' (объекты не найдены)');
         $('count' + layerNum).textContent = entities.length + ' объектов';
 
         renderLayer(layerNum);
@@ -61,6 +74,7 @@
         updateEmptyHint();
         updateTransformBadge();
         $('btn-export').disabled = state.layers[2].entities.length === 0;
+        if (layerNum === 2) updateExportLabel();
 
         if (layerNum === 2 && entities.length && state.layers[1].opacity === 1) {
           state.layers[1].opacity = 0.4;
@@ -348,14 +362,32 @@
   }
 
   // ---------------- export ----------------
+  function updateExportLabel() {
+    const st = state.layers[2];
+    const btn = $('btn-export');
+    const hint = $('export-hint');
+    if (st.kind === 'gcode') {
+      btn.textContent = 'Скачать преобразованную УП (слой 2)';
+      hint.textContent = 'Экспортируется исходный G-code слоя 2 с применённым преобразованием к координатам X/Y всех перемещений, дуг (G2/G3) и циклов сверления — остальные команды (F, S, M, Z, комментарии) не изменяются.';
+    } else {
+      btn.textContent = 'Скачать преобразованный DXF (слой 2)';
+      hint.textContent = 'Экспортируются геометрические объекты слоя 2 с применённым преобразованием (или в исходном виде, если преобразование ещё не рассчитано).';
+    }
+  }
+
   function wireExportUI() {
     $('btn-export').addEventListener('click', () => {
       const st = state.layers[2];
       if (!st.entities.length) return;
-      const t = st.transform;
-      const outEntities = t ? st.entities.map(e => TC.geo.transformEntity(t, e)) : st.entities;
       const baseName = (st.fileName || 'layer2').replace(/\.[^.]+$/, '');
-      TC.dxfWriter.download(outEntities, baseName + '_transformed.dxf');
+      const t = st.transform;
+      if (st.kind === 'gcode') {
+        const text = TC.gcodeWriter.generate(st.program, t);
+        TC.gcodeWriter.download(text, baseName + '_transformed.' + (st.fileExt || 'nc'));
+      } else {
+        const outEntities = t ? st.entities.map(e => TC.geo.transformEntity(t, e)) : st.entities;
+        TC.dxfWriter.download(outEntities, baseName + '_transformed.dxf');
+      }
     });
   }
 
