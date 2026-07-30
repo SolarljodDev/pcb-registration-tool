@@ -136,6 +136,42 @@ TC.geo = (function () {
     return a / 2;
   }
 
+  // Ray-casting point-in-polygon test. `points` is a closed loop (last point
+  // does not need to repeat the first - the edge wraps implicitly).
+  function pointInPolygon(x, y, points) {
+    let inside = false;
+    const n = points.length;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const xi = points[i].x, yi = points[i].y;
+      const xj = points[j].x, yj = points[j].y;
+      const intersect = ((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function pointSegmentDist(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 > 1e-12 ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const cx = x1 + t * dx, cy = y1 + t * dy;
+    return hypot(px - cx, py - cy);
+  }
+
+  // Shortest distance from (x,y) to any edge of a closed polygon loop -
+  // used as a margin/clearance check (independent of inside/outside).
+  function distToPolygon(x, y, points) {
+    let best = Infinity;
+    const n = points.length;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const d = pointSegmentDist(x, y, points[i].x, points[i].y, points[j].x, points[j].y);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
   function polygonCentroid(points) {
     const area = polygonArea(points);
     if (Math.abs(area) < 1e-12) {
@@ -392,6 +428,7 @@ TC.geo = (function () {
   return {
     solveLinearSystem, fitAffine, identityTransform, transformPoint,
     svd2x2, decompose, polygonArea, polygonCentroid,
+    pointInPolygon, pointSegmentDist, distToPolygon,
     bulgeToArc, sampleArc, flattenPolyline, transformCircle, transformArc,
     ellipsePoint, transformEllipse, transformEntity, transformPolylinePoints,
     hypot,

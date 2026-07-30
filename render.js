@@ -204,6 +204,47 @@ TC.render = (function () {
     return g;
   }
 
+  // ---------------- height-map overlay ----------------
+  // Simple two-color (cool -> warm) gradient for a normalized height in [0,1].
+  function heightColor(tNorm) {
+    const c = Math.max(0, Math.min(1, tNorm));
+    const lo = [0x2b, 0x6c, 0xb0], hi = [0xc5, 0x30, 0x30];
+    const rgb = lo.map((v, i) => Math.round(v + (hi[i] - v) * c));
+    return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+  }
+
+  // Draws one scan-point marker (already in world/screen coordinates - the
+  // caller is responsible for running the point through the affine
+  // transform first, so this stays a plain circle even under a sheared/
+  // reflected transform instead of rendering as a distorted ellipse).
+  // status: 'pending' | 'measured' | 'excluded'. zNorm (0..1) colors 'measured'.
+  function createHeightmapPoint(x, y, status, zNorm) {
+    const g = el('g', { class: 'tc-heightmap-point tc-hm-' + status, 'pointer-events': 'none' });
+    const s = 1.1;
+    if (status === 'excluded') {
+      g.appendChild(el('line', { x1: x - s, y1: y - s, x2: x + s, y2: y + s, 'vector-effect': 'non-scaling-stroke' }));
+      g.appendChild(el('line', { x1: x - s, y1: y + s, x2: x + s, y2: y - s, 'vector-effect': 'non-scaling-stroke' }));
+    } else {
+      const fill = status === 'measured' ? heightColor(zNorm == null ? 0.5 : zNorm) : 'none';
+      g.appendChild(el('circle', { cx: x, cy: y, r: s, fill, 'vector-effect': 'non-scaling-stroke' }));
+    }
+    return g;
+  }
+
+  // Highlight for the auto/manually-detected board outline or an excluded
+  // hole/cutout shape, drawn directly (not via buildEntityGroup) so it can
+  // use its own distinct styling and sit in world coordinates.
+  function createShapeHighlight(shape, cls) {
+    const g = el('g', { class: 'tc-shape-highlight ' + cls, 'pointer-events': 'none' });
+    if (shape.kind === 'circle') {
+      g.appendChild(el('circle', { cx: shape.cx, cy: shape.cy, r: shape.r, fill: 'none', 'vector-effect': 'non-scaling-stroke' }));
+    } else {
+      const d = polylinePathD(shape.points, true);
+      g.appendChild(el('path', { d, fill: 'none', 'vector-effect': 'non-scaling-stroke' }));
+    }
+    return g;
+  }
+
   // Pan/zoom controller. `worldGroup` is the <g> whose transform this drives.
   function createViewport(svgRoot, worldGroup) {
     let zoom = 1, px = 0, py = 0;
@@ -242,5 +283,8 @@ TC.render = (function () {
     return { zoomAt, pan, fit, screenToWorld, getLocalPoint, get zoom() { return zoom; } };
   }
 
-  return { entityBBox, unionBBox, computeEntityCenter, buildEntityGroup, createMarker, createHighlightRing, createViewport, NS };
+  return {
+    entityBBox, unionBBox, computeEntityCenter, buildEntityGroup, createMarker, createHighlightRing, createViewport, NS,
+    heightColor, createHeightmapPoint, createShapeHighlight,
+  };
 })();

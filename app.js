@@ -18,6 +18,18 @@
     selectedRefId: null,
     selected: null,
     transformResult: null,
+    machine: { baud: 115200, statusPoll: null },
+    heightmap: {
+      sourceLayer: 1,
+      outlineShape: null,
+      exclusions: [],
+      gridParams: { stepX: 5, stepY: 5, lockXY: true, margin: 1.5 },
+      plan: null,
+      order: [],
+      liveSamples: [],
+      samples: [],
+      scanning: false,
+    },
   };
 
   let viewport = null;
@@ -39,6 +51,8 @@
     wireTransformUI();
     wireExportUI();
     wireDragDrop();
+    wireMachineUI();
+    wireHeightmapUI();
     updateEmptyHint();
     renderRefTable();
     updateTransformBadge();
@@ -336,6 +350,7 @@
     if (!state.selected) {
       infoEl.textContent = 'Кликните по замкнутой фигуре (окружность, дуга, контур) на чертеже — программа вычислит её центр.';
       btn.disabled = true;
+      updateHeightmapSelectionButtons();
       return;
     }
     const { fileLayer, entity, center } = state.selected;
@@ -345,6 +360,7 @@
     if (center.radius != null) html += `<div><span class="k">R =</span> ${center.radius.toFixed(4)}</div>`;
     infoEl.innerHTML = html;
     btn.disabled = false;
+    updateHeightmapSelectionButtons();
   }
 
   // ---------------- reference points ----------------
@@ -486,6 +502,8 @@
     renderTransformResult(fit);
     updateTransformBadge();
     $('btn-export').disabled = state.layers[2].items.length === 0;
+    updateScanButtons();
+    if (state.heightmap.sourceLayer === 2) renderHeightmapOverlay();
   }
 
   function updateOffsetButtonState() {
@@ -522,6 +540,8 @@
     applyLayerVisualState(2);
     $('transform-result').innerHTML = '';
     updateTransformBadge();
+    updateScanButtons();
+    if (state.heightmap.sourceLayer === 2) renderHeightmapOverlay();
   }
 
   function updateTransformBadge() {
@@ -569,7 +589,8 @@
   function downloadLayer2Item(item, t) {
     const baseName = (item.fileName || 'layer2').replace(/\.[^.]+$/, '');
     if (item.kind === 'gcode') {
-      const text = TC.gcodeWriter.generate(item.program, t);
+      const hm = getHeightmapForExport();
+      const text = TC.gcodeWriter.generate(item.program, t, hm);
       TC.gcodeWriter.download(text, baseName + '_transformed.' + (item.fileExt || 'nc'));
     } else {
       const itemEntities = state.layers[2].entities.filter(e => e._item === item.itemId);
@@ -596,6 +617,362 @@
 
   function updateEmptyHint() {
     $('empty-hint').style.display = (state.layers[1].entities.length || state.layers[2].entities.length) ? 'none' : 'flex';
+  }
+
+  // ---------------- machine (COM / Web Serial) ----------------
+  function appendConsoleLine(text, isError) {
+    const box = $('machine-console');
+    const line = document.createElement('div');
+    line.className = 'console-line' + (isError ? ' error' : '');
+    line.textContent = text;
+    box.appendChild(line);
+    while (box.childNodes.length > 500) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function setMachineConnectedUI(connected) {
+    $('btn-machine-connect').disabled = connected;
+    $('machine-baud').disabled = connected;
+    $('btn-machine-disconnect').disabled = !connected;
+    $('btn-machine-stop').disabled = !connected;
+    $('btn-machine-send').disabled = !connected;
+    $('machine-cmd').disabled = !connected;
+    document.querySelectorAll('.jog-btn').forEach(b => b.disabled = !connected);
+    const badge = $('machine-status');
+    badge.textContent = connected ? 'подключено' : 'не подключено';
+    badge.classList.toggle('ok', connected);
+    updateScanButtons();
+  }
+
+  function wireMachineUI() {
+    if (!TC.serial.isSupported()) {
+      $('machine-unsupported').style.display = '';
+      $('btn-machine-connect').disabled = true;
+      return;
+    }
+
+    TC.serial.on('line', line => appendConsoleLine(line));
+    TC.serial.on('error', msg => appendConsoleLine('! ' + msg, true));
+    TC.serial.on('status', st => {
+      const badge = $('machine-status');
+      const pos = st.WPos || st.MPos;
+      badge.textContent = st.state + (pos ? ` X${pos.x.toFixed(3)} Y${pos.y.toFixed(3)} Z${pos.z.toFixed(3)}` : '');
+      badge.classList.toggle('warn', /alarm/i.test(st.state));
+    });
+    TC.serial.on('connect', () => {
+      setMachineConnectedUI(true);
+      appendConsoleLine('--- подключено ---');
+      state.machine.statusPoll = setInterval(() => TC.serial.requestStatus(), 400);
+    });
+    TC.serial.on('disconnect', () => {
+      setMachineConnectedUI(false);
+      appendConsoleLine('--- отключено ---');
+      if (state.machine.statusPoll) { clearInterval(state.machine.statusPoll); state.machine.statusPoll = null; }
+    });
+
+    $('btn-machine-connect').addEventListener('click', async () => {
+      try {
+        await TC.serial.connect(parseInt($('machine-baud').value, 10));
+      } catch (err) {
+        appendConsoleLine('! ' + err.message, true);
+      }
+    });
+    $('btn-machine-disconnect').addEventListener('click', () => TC.serial.disconnect());
+    $('btn-machine-stop').addEventListener('click', () => {
+      TC.serial.cancelPending('Остановлено кнопкой СТОП');
+      TC.serial.softReset();
+      appendConsoleLine('--- STOP (soft-reset) ---');
+    });
+
+    document.querySelectorAll('.jog-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const axis = btn.dataset.axis;
+        const dir = parseFloat(btn.dataset.dir);
+        const step = parseFloat($('jog-step').value);
+        TC.serial.jog({ [axis]: dir * step }, 500).catch(err => appendConsoleLine('! ' + err.message, true));
+      });
+    });
+
+    function sendManualCmd() {
+      const inp = $('machine-cmd');
+      const cmd = inp.value.trim();
+      if (!cmd) return;
+      inp.value = '';
+      appendConsoleLine('> ' + cmd);
+      TC.serial.send(cmd).catch(err => appendConsoleLine('! ' + err.message, true));
+    }
+    $('btn-machine-send').addEventListener('click', sendManualCmd);
+    $('machine-cmd').addEventListener('keydown', e => { if (e.key === 'Enter') sendManualCmd(); });
+  }
+
+  // ---------------- height map ----------------
+  function getSourceEntities() {
+    return state.layers[state.heightmap.sourceLayer].entities;
+  }
+
+  function getSourceTransform() {
+    return state.heightmap.sourceLayer === 2 ? state.layers[2].transform : null;
+  }
+
+  // Maps a heightmap shape (in nominal/source-layer coordinates) into
+  // real/world coordinates for display, reusing the exact same transform
+  // math already used for entities (a circle becomes an ellipse under a
+  // sheared/non-uniform transform - approximated as a sampled polygon here
+  // since it's only used for an on-canvas highlight, not for milling).
+  function transformShapeForDisplay(shape, t) {
+    if (!t) return shape.kind === 'circle' ? shape : { kind: 'polygon', points: shape.points };
+    if (shape.kind === 'circle') {
+      const res = TC.geo.transformCircle(t, shape.cx, shape.cy, shape.r);
+      if (res.type === 'circle') return { kind: 'circle', cx: res.cx, cy: res.cy, r: res.r };
+      const pts = [];
+      const n = 48;
+      for (let i = 0; i < n; i++) pts.push(TC.geo.ellipsePoint(res.cx, res.cy, res.majorX, res.majorY, res.ratio, (i / n) * Math.PI * 2));
+      return { kind: 'polygon', points: pts };
+    }
+    return { kind: 'polygon', points: shape.points.map(p => TC.geo.transformPoint(t, p.x, p.y)) };
+  }
+
+  function updateHeightmapSelectionButtons() {
+    const sel = state.selected;
+    const eligible = !!(sel && sel.fileLayer === state.heightmap.sourceLayer && TC.heightmap.shapeFromEntity(sel.entity));
+    $('btn-hm-mark-outline').disabled = !eligible;
+    $('btn-hm-add-exclusion').disabled = !eligible;
+  }
+
+  function resetHeightmapPlan() {
+    state.heightmap.plan = null;
+    state.heightmap.order = [];
+    state.heightmap.liveSamples = [];
+    state.heightmap.samples = [];
+    $('btn-hm-scan').disabled = true;
+    $('btn-hm-download-map').disabled = true;
+    $('hm-grid-info').textContent = '';
+    $('hm-first-point-info').textContent = 'Перед стартом подведите щуп джогом точно над первой точкой сетки на небольшой безопасной высоте.';
+    $('hm-progress').textContent = '';
+    renderHeightmapOverlay();
+  }
+
+  function updateOutlineInfo() {
+    const el = $('hm-outline-info');
+    const s = state.heightmap.outlineShape;
+    el.textContent = s
+      ? `Контур: ${s.kind === 'circle' ? 'окружность' : 'полилиния'} (id ${s.entityId}), площадь ${s.area.toFixed(2)}`
+      : 'Контур не определён.';
+  }
+
+  function renderExclusionList() {
+    const box = $('hm-exclusion-list');
+    const list = state.heightmap.exclusions;
+    if (!list.length) { box.innerHTML = '<div class="file-name">Исключений нет</div>'; return; }
+    box.innerHTML = '';
+    list.forEach(shape => {
+      const row = document.createElement('div');
+      row.className = 'file-list-row';
+      row.innerHTML =
+        `<span class="file-list-name">${shape.kind === 'circle' ? 'окружность' : 'полилиния'} (id ${shape.entityId})</span>` +
+        `<button type="button" class="rm-btn" title="Убрать">✕</button>`;
+      row.querySelector('.rm-btn').addEventListener('click', () => {
+        state.heightmap.exclusions = state.heightmap.exclusions.filter(s => s.entityId !== shape.entityId);
+        renderExclusionList();
+      });
+      box.appendChild(row);
+    });
+  }
+
+  function renderHeightmapOverlay() {
+    const group = $('heightmap-group');
+    group.innerHTML = '';
+    const st = state.heightmap;
+    const t = getSourceTransform();
+
+    if (st.outlineShape) group.appendChild(TC.render.createShapeHighlight(transformShapeForDisplay(st.outlineShape, t), 'outline'));
+    st.exclusions.forEach(h => group.appendChild(TC.render.createShapeHighlight(transformShapeForDisplay(h, t), 'hole')));
+
+    if (!st.plan) return;
+    const liveSamples = st.liveSamples;
+    let zmin = Infinity, zmax = -Infinity;
+    liveSamples.forEach(s => { zmin = Math.min(zmin, s.rawZ); zmax = Math.max(zmax, s.rawZ); });
+    const findSample = (x, y) => liveSamples.find(s => Math.abs(s.nomX - x) < 1e-6 && Math.abs(s.nomY - y) < 1e-6);
+
+    for (const col of st.plan.grid) {
+      for (const pt of col) {
+        const real = t ? TC.geo.transformPoint(t, pt.x, pt.y) : { x: pt.x, y: pt.y };
+        if (!pt.included) { group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'excluded')); continue; }
+        const s = findSample(pt.x, pt.y);
+        if (s) {
+          const norm = zmax > zmin ? (s.rawZ - zmin) / (zmax - zmin) : 0.5;
+          group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'measured', norm));
+        } else {
+          group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'pending'));
+        }
+      }
+    }
+  }
+
+  function updateScanButtons() {
+    const st = state.heightmap;
+    const ready = TC.serial.connected && st.order.length > 0 && !st.scanning &&
+      (st.sourceLayer !== 2 || !!state.layers[2].transform);
+    $('btn-hm-scan').disabled = !ready;
+    $('btn-hm-abort').disabled = !st.scanning;
+  }
+
+  function readScanParams() {
+    return {
+      firstDescent: parseFloat($('hm-first-descent').value) || 3,
+      hopHeight: parseFloat($('hm-hop-height').value) || 0.3,
+      probeFeed: parseFloat($('hm-probe-feed').value) || 60,
+      doubleTouch: $('hm-double-touch').checked,
+    };
+  }
+
+  function getHeightmapForExport() {
+    const st = state.heightmap;
+    if (!$('hm-apply-export').checked || !st.samples.length) return null;
+    return {
+      interpolate: TC.heightmap.makeInterpolator(st.samples),
+      maxSegmentLength: st.plan ? Math.min(st.plan.actualStepX, st.plan.actualStepY) : 5,
+    };
+  }
+
+  async function startHeightmapScan() {
+    const st = state.heightmap;
+    if (!TC.serial.connected) { alert('Сначала подключитесь к станку.'); return; }
+    if (!st.order.length) { alert('Сначала постройте сетку.'); return; }
+    const transform = getSourceTransform();
+    if (st.sourceLayer === 2 && !transform) { alert('Сначала рассчитайте преобразование слоя 2.'); return; }
+
+    st.scanning = true;
+    st.liveSamples = [];
+    st.samples = [];
+    updateScanButtons();
+    const params = readScanParams();
+    try {
+      const samples = await TC.heightmap.runScan(TC.serial, st.order, transform, params, {
+        onProgress(done, total, sample) {
+          $('hm-progress').textContent = `Точка ${done}/${total}`;
+          st.liveSamples.push(sample);
+          renderHeightmapOverlay();
+        },
+      });
+      st.samples = samples;
+      $('hm-progress').textContent = `Готово: измерено ${samples.length} точек`;
+      $('btn-hm-download-map').disabled = false;
+    } catch (err) {
+      $('hm-progress').textContent = 'Остановлено: ' + err.message;
+    } finally {
+      st.scanning = false;
+      updateScanButtons();
+    }
+  }
+
+  function wireHeightmapUI() {
+    const st = state.heightmap;
+
+    $('hm-source-layer').addEventListener('change', e => {
+      st.sourceLayer = parseInt(e.target.value, 10);
+      st.outlineShape = null;
+      st.exclusions = [];
+      updateOutlineInfo();
+      renderExclusionList();
+      resetHeightmapPlan();
+      updateHeightmapSelectionButtons();
+    });
+
+    $('btn-hm-detect-outline').addEventListener('click', () => {
+      const shape = TC.heightmap.autoDetectOutline(getSourceEntities());
+      if (!shape) { alert('Не найдено ни одной замкнутой фигуры (окружность/замкнутая полилиния) на этом слое.'); return; }
+      st.outlineShape = shape;
+      updateOutlineInfo();
+      resetHeightmapPlan();
+    });
+
+    $('btn-hm-mark-outline').addEventListener('click', () => {
+      if (!state.selected) return;
+      const shape = TC.heightmap.shapeFromEntity(state.selected.entity);
+      if (!shape) { alert('Выбранная фигура не замкнута (нужна окружность или замкнутая полилиния).'); return; }
+      st.outlineShape = shape;
+      updateOutlineInfo();
+      resetHeightmapPlan();
+    });
+
+    $('btn-hm-auto-holes').addEventListener('click', () => {
+      const excludeId = st.outlineShape ? st.outlineShape.entityId : null;
+      const entities = getSourceEntities();
+      const ids = new Set(TC.heightmap.autoSelectCircleIds(entities, excludeId));
+      const existingIds = new Set(st.exclusions.map(s => s.entityId));
+      entities.forEach(e => {
+        if (ids.has(e.id) && !existingIds.has(e.id)) {
+          const shape = TC.heightmap.shapeFromEntity(e);
+          if (shape) st.exclusions.push(shape);
+        }
+      });
+      renderExclusionList();
+      resetHeightmapPlan();
+    });
+
+    $('btn-hm-add-exclusion').addEventListener('click', () => {
+      if (!state.selected) return;
+      const shape = TC.heightmap.shapeFromEntity(state.selected.entity);
+      if (!shape) { alert('Выбранная фигура не замкнута (нужна окружность или замкнутая полилиния).'); return; }
+      if (st.exclusions.some(s => s.entityId === shape.entityId)) return;
+      st.exclusions.push(shape);
+      renderExclusionList();
+      resetHeightmapPlan();
+    });
+
+    $('hm-lock-xy').addEventListener('change', e => {
+      $('hm-step-y').disabled = e.target.checked;
+      if (e.target.checked) $('hm-step-y').value = $('hm-step-x').value;
+    });
+    $('hm-step-x').addEventListener('input', () => { if ($('hm-lock-xy').checked) $('hm-step-y').value = $('hm-step-x').value; });
+
+    $('btn-hm-build-grid').addEventListener('click', () => {
+      if (!st.outlineShape) { alert('Сначала определите контур платы.'); return; }
+      const opts = {
+        stepX: Math.max(0.1, parseFloat($('hm-step-x').value) || 5),
+        stepY: Math.max(0.1, parseFloat($('hm-step-y').value) || 5),
+        lockXY: $('hm-lock-xy').checked,
+        margin: Math.max(0, parseFloat($('hm-margin').value) || 0),
+      };
+      const plan = TC.heightmap.planGrid(st.outlineShape, st.exclusions, opts);
+      const order = TC.heightmap.serpentineOrder(plan);
+      st.plan = plan;
+      st.order = order;
+      st.liveSamples = [];
+      st.samples = [];
+      const totalCells = plan.pointsX * plan.pointsY;
+      $('hm-grid-info').textContent =
+        `${plan.pointsX}×${plan.pointsY} точек (шаг ${plan.actualStepX.toFixed(3)}×${plan.actualStepY.toFixed(3)} мм), ` +
+        `к сканированию: ${order.length} из ${totalCells}`;
+      if (order.length) {
+        const t = getSourceTransform();
+        const first = t ? TC.geo.transformPoint(t, order[0].x, order[0].y) : { x: order[0].x, y: order[0].y };
+        $('hm-first-point-info').textContent =
+          `Первая точка (реальные координаты станка): X${first.x.toFixed(3)} Y${first.y.toFixed(3)} — подведите щуп джогом сюда перед стартом.`;
+      } else {
+        $('hm-first-point-info').textContent = 'Нет ни одной точки для сканирования — проверьте контур/исключения/отступ.';
+      }
+      renderHeightmapOverlay();
+      updateScanButtons();
+    });
+
+    $('btn-hm-scan').addEventListener('click', startHeightmapScan);
+    $('btn-hm-abort').addEventListener('click', () => {
+      TC.serial.cancelPending('Скан остановлен пользователем');
+      TC.serial.softReset();
+    });
+
+    $('btn-hm-download-map').addEventListener('click', () => {
+      if (!st.samples.length || !st.plan) return;
+      const xml = TC.heightmap.buildMapXml(st.samples, st.plan.pointsX, st.plan.pointsY);
+      TC.heightmap.downloadMap(xml, 'heightmap.map');
+    });
+
+    updateOutlineInfo();
+    renderExclusionList();
+    updateHeightmapSelectionButtons();
+    updateScanButtons();
   }
 
   document.addEventListener('DOMContentLoaded', init);

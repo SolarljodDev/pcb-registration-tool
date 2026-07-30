@@ -98,7 +98,7 @@ TC.gcode = (function () {
     let id = 1;
     let motion = null;
     let distMode = 'abs';
-    let curX = 0, curY = 0;
+    let curX = 0, curY = 0, curZ = 0;
     const drillXY = new Set(); // dedupes vertical-only (Z) moves at the same XY
 
     for (let li = 0; li < rawLines.length; li++) {
@@ -125,11 +125,12 @@ TC.gcode = (function () {
       const wz = words.find(w => w.letter === 'Z');
       const hasXY = !!(wx || wy);
 
-      const startX = curX, startY = curY;
+      const startX = curX, startY = curY, startZ = curZ;
       const newX = wx ? (distMode === 'inc' ? curX + wx.value : wx.value) : curX;
       const newY = wy ? (distMode === 'inc' ? curY + wy.value : wy.value) : curY;
+      const newZ = wz ? (distMode === 'inc' ? curZ + wz.value : wz.value) : curZ;
 
-      const rec = { lineIndex: li, raw, words, distMode, hasXY, startX, startY, endX: newX, endY: newY, arc: null };
+      const rec = { lineIndex: li, raw, words, distMode, hasXY, startX, startY, startZ, endX: newX, endY: newY, endZ: newZ, arc: null, effMotion };
 
       if (hasXY && (effMotion === 2 || effMotion === 3)) {
         const ccw = effMotion === 3;
@@ -169,6 +170,7 @@ TC.gcode = (function () {
       }
 
       if (hasXY) { curX = newX; curY = newY; }
+      curZ = newZ;
       lines.push(rec);
     }
 

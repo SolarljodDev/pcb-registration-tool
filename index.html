@@ -106,6 +106,113 @@
         </div>
       </details>
 
+      <details class="panel" open>
+        <summary><span>Станок (COM)</span><span class="badge" id="machine-status">не подключено</span></summary>
+        <div class="panel-body">
+          <div class="hint error" id="machine-unsupported" style="display:none;">
+            Web Serial недоступен в этом браузере — подключение к станку работает только в Chrome/Edge.
+          </div>
+          <div class="row">
+            <select id="machine-baud" style="flex:1;">
+              <option value="115200" selected>115200</option>
+              <option value="250000">250000</option>
+              <option value="230400">230400</option>
+              <option value="57600">57600</option>
+              <option value="9600">9600</option>
+            </select>
+            <button type="button" id="btn-machine-connect" class="primary">Подключиться</button>
+            <button type="button" id="btn-machine-disconnect" disabled>Отключить</button>
+          </div>
+
+          <label>Джог (шаг, мм)</label>
+          <div class="row" style="flex-wrap:wrap;">
+            <select id="jog-step" style="width:70px;">
+              <option value="0.05">0.05</option>
+              <option value="0.1">0.1</option>
+              <option value="1" selected>1</option>
+              <option value="5">5</option>
+              <option value="10">10</option>
+            </select>
+            <button type="button" class="jog-btn" data-axis="X" data-dir="-1" disabled>X−</button>
+            <button type="button" class="jog-btn" data-axis="X" data-dir="1" disabled>X+</button>
+            <button type="button" class="jog-btn" data-axis="Y" data-dir="-1" disabled>Y−</button>
+            <button type="button" class="jog-btn" data-axis="Y" data-dir="1" disabled>Y+</button>
+            <button type="button" class="jog-btn" data-axis="Z" data-dir="-1" disabled>Z−</button>
+            <button type="button" class="jog-btn" data-axis="Z" data-dir="1" disabled>Z+</button>
+          </div>
+          <div class="row" style="margin-top:6px;">
+            <button type="button" id="btn-machine-stop" class="danger-btn" style="width:100%;" disabled>⏹ СТОП (soft-reset)</button>
+          </div>
+
+          <label>Консоль</label>
+          <div id="machine-console" class="console-box"></div>
+          <div class="row" style="margin-top:4px;">
+            <input type="text" id="machine-cmd" placeholder="G-code команда…" style="flex:1;" disabled>
+            <button type="button" id="btn-machine-send" disabled>Отправить</button>
+          </div>
+        </div>
+      </details>
+
+      <details class="panel" open>
+        <summary><span>Карта высот</span></summary>
+        <div class="panel-body">
+          <label>Источник контура платы</label>
+          <select id="hm-source-layer">
+            <option value="1">Слой 1</option>
+            <option value="2">Слой 2 (с текущим преобразованием)</option>
+          </select>
+
+          <div class="row" style="margin-top:6px;">
+            <button type="button" id="btn-hm-detect-outline">Определить контур автоматически</button>
+            <button type="button" id="btn-hm-mark-outline" disabled>Отметить выбранную фигуру как контур</button>
+          </div>
+          <div class="hint" id="hm-outline-info">Контур не определён.</div>
+
+          <div class="row" style="margin-top:6px;">
+            <button type="button" id="btn-hm-auto-holes">Автовыделить отверстия (все окружности)</button>
+            <button type="button" id="btn-hm-add-exclusion" disabled>+ выбранную фигуру в исключения</button>
+          </div>
+          <div class="file-list" id="hm-exclusion-list"><div class="file-name">Исключений нет</div></div>
+
+          <label style="margin-top:6px;">Шаг сетки (мм, в координатах чертежа)</label>
+          <div class="row">
+            <input type="number" id="hm-step-x" step="any" value="5" style="width:70px;">
+            <span>×</span>
+            <input type="number" id="hm-step-y" step="any" value="5" style="width:70px;" disabled>
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="hm-lock-xy" checked> одинаковый</label>
+          </div>
+          <label>Отступ от края/выреза (мм)</label>
+          <input type="number" id="hm-margin" step="any" value="1.5">
+          <div class="row" style="margin-top:6px;">
+            <button type="button" id="btn-hm-build-grid" style="width:100%;">Построить сетку</button>
+          </div>
+          <div class="hint" id="hm-grid-info"></div>
+
+          <label style="margin-top:6px;">Параметры сканирования</label>
+          <div class="row">
+            <label style="flex:1;margin:0;">Первый спуск, мм<input type="number" id="hm-first-descent" step="any" value="3"></label>
+            <label style="flex:1;margin:0;">Подскок, мм<input type="number" id="hm-hop-height" step="any" value="0.3"></label>
+          </div>
+          <label>Подача щупа, мм/мин</label>
+          <input type="number" id="hm-probe-feed" step="any" value="60">
+          <label class="checkbox-row"><input type="checkbox" id="hm-double-touch"> проверочное перекасание</label>
+
+          <div class="hint" id="hm-first-point-info">Перед стартом подведите щуп джогом точно над первой точкой сетки на небольшой безопасной высоте.</div>
+
+          <div class="row" style="margin-top:6px;">
+            <button type="button" id="btn-hm-scan" class="primary" style="width:100%;" disabled>Начать скан</button>
+            <button type="button" id="btn-hm-abort" class="danger-btn" disabled>Стоп</button>
+          </div>
+          <div class="hint" id="hm-progress"></div>
+
+          <label class="checkbox-row" style="margin-top:6px;"><input type="checkbox" id="hm-apply-export"> применять карту высот при экспорте УП</label>
+          <div class="row">
+            <button type="button" id="btn-hm-download-map" disabled style="width:100%;">Скачать .map (для просмотра в ioSender)</button>
+          </div>
+          <div class="hint">Карта применяется напрямую при экспорте УП (.nc/.gcode) слоя 2 — компенсация Z считается в браузере. «.map» — необязательный файл только для просмотра в ioSender, не для применения там (см. README).</div>
+        </div>
+      </details>
+
     </aside>
 
     <div id="viewport-container">
@@ -114,6 +221,7 @@
           <g id="layer1-group" class="tc-layer layer1" data-file-layer="1"></g>
           <g id="layer2-group" class="tc-layer layer2" data-file-layer="2"></g>
           <g id="markers-group"></g>
+          <g id="heightmap-group"></g>
         </g>
       </svg>
       <div class="empty-hint" id="empty-hint">Загрузите DXF, SVG или готовую УП (.nc/.gcode) слоя 1, чтобы начать<br>(файлы можно перетащить прямо сюда, в слой 2 — сразу несколько)</div>
@@ -142,6 +250,8 @@
 <script src="gcode-parser.js"></script>
 <script src="gcode-writer.js"></script>
 <script src="render.js"></script>
+<script src="serial.js"></script>
+<script src="heightmap.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

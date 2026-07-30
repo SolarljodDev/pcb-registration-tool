@@ -26,7 +26,7 @@ TC.gcodeWriter = (function () {
   function buildLine(rec, opts) {
     const { code, comment } = TC.gcode.splitComment(rec.raw);
     const provided = {};
-    for (const k of ['X', 'Y', 'I', 'J']) if (opts[k] != null) provided[k] = opts[k];
+    for (const k of ['X', 'Y', 'Z', 'I', 'J']) if (opts[k] != null) provided[k] = opts[k];
     const dropLetters = opts.dropLetters || [];
     const handled = new Set();
     const edits = [];
@@ -89,29 +89,111 @@ TC.gcodeWriter = (function () {
     return { kind: 'flatten', points };
   }
 
-  function generate(program, t) {
-    if (!t) return program.rawText;
+  // Angle span of an arc segment (start->end, CCW/CW per `ccw`) in its own
+  // (untransformed) plane - same computation transformArcSeg uses internally
+  // for its "flatten" case, needed here again because height-map mode always
+  // flattens (a true G2/G3 has no interior points to attach Z corrections to).
+  function arcAngleSpan(S, E, C, r, ccw) {
+    const isFull = Math.hypot(E.x - S.x, E.y - S.y) < 1e-6 * Math.max(1, r);
+    const a0 = Math.atan2(S.y - C.y, S.x - C.x);
+    let a1;
+    if (isFull) {
+      a1 = a0 + (ccw ? 1 : -1) * Math.PI * 2;
+    } else {
+      a1 = Math.atan2(E.y - C.y, E.x - C.x);
+      if (ccw) { while (a1 <= a0) a1 += Math.PI * 2; }
+      else { while (a1 >= a0) a1 -= Math.PI * 2; }
+    }
+    return { a0, a1 };
+  }
+
+  // `heightmap`, when given, is { interpolate(x,y) -> zDelta, maxSegmentLength }.
+  // It adds a Z correction on top of the (optional) XY affine transform `t`,
+  // splitting cutting moves into short sub-segments so the compensation
+  // actually follows the measured surface instead of only landing at
+  // existing vertices (same idea ioSender's own height-map apply uses).
+  function generate(program, t, heightmap) {
+    if (!t && !heightmap) return program.rawText;
     const out = [];
+    const tp = (x, y) => t ? TC.geo.transformPoint(t, x, y) : { x, y };
+
     for (const rec of program.lines) {
-      if (!rec.hasXY) { out.push(rec.raw); continue; }
+      if (!rec.hasXY) {
+        if (heightmap && rec.words.some(w => w.letter === 'Z')) {
+          const p = tp(rec.startX, rec.startY);
+          const z = rec.endZ + heightmap.interpolate(p.x, p.y);
+          out.push(buildLine(rec, { Z: z }));
+        } else {
+          out.push(rec.raw);
+        }
+        continue;
+      }
+
       if (rec.arc && rec.arc.r > 1e-9) {
         const S = { x: rec.startX, y: rec.startY }, E = { x: rec.endX, y: rec.endY }, C = { x: rec.arc.cx, y: rec.arc.cy };
-        const res = transformArcSeg(t, S, E, C, rec.arc.r, rec.arc.ccw);
-        if (res.kind === 'arc') {
-          const newI = res.C.x - res.S.x, newJ = res.C.y - res.S.y;
-          out.push(buildLine(rec, { X: res.E.x, Y: res.E.y, I: newI, J: newJ, forceG: res.ccw ? 3 : 2 }));
+        if (!heightmap) {
+          const res = transformArcSeg(t, S, E, C, rec.arc.r, rec.arc.ccw);
+          if (res.kind === 'arc') {
+            const newI = res.C.x - res.S.x, newJ = res.C.y - res.S.y;
+            out.push(buildLine(rec, { X: res.E.x, Y: res.E.y, I: newI, J: newJ, forceG: res.ccw ? 3 : 2 }));
+          } else {
+            const synth = [];
+            res.points.forEach((p, k) => {
+              if (k === 0) synth.push(buildLine(rec, { X: p.x, Y: p.y, forceG: 1, dropLetters: ['I', 'J'] }));
+              else synth.push(`G1 X${fmt(p.x)} Y${fmt(p.y)}`);
+            });
+            out.push(synth.join('\n'));
+          }
         } else {
+          // Height-map mode always flattens the arc (even a pure similarity
+          // transform keeps it a true G2/G3, which can't carry per-point Z).
+          const { a0, a1 } = arcAngleSpan(S, E, C, rec.arc.r, rec.arc.ccw);
+          const arcLen = Math.abs(a1 - a0) * rec.arc.r;
+          const segs = Math.max(3, Math.ceil(arcLen / heightmap.maxSegmentLength));
           const synth = [];
-          res.points.forEach((p, k) => {
-            if (k === 0) synth.push(buildLine(rec, { X: p.x, Y: p.y, forceG: 1, dropLetters: ['I', 'J'] }));
-            else synth.push(`G1 X${fmt(p.x)} Y${fmt(p.y)}`);
-          });
+          for (let k = 1; k <= segs; k++) {
+            const ang = a0 + (a1 - a0) * (k / segs);
+            const px = C.x + rec.arc.r * Math.cos(ang), py = C.y + rec.arc.r * Math.sin(ang);
+            const p = tp(px, py);
+            const zBase = rec.startZ + (rec.endZ - rec.startZ) * (k / segs);
+            const z = zBase + heightmap.interpolate(p.x, p.y);
+            if (k === 1) synth.push(buildLine(rec, { X: p.x, Y: p.y, Z: z, forceG: 1, dropLetters: ['I', 'J'] }));
+            else synth.push(`G1 X${fmt(p.x)} Y${fmt(p.y)} Z${fmt(z)}`);
+          }
           out.push(synth.join('\n'));
         }
-      } else {
-        const Ep = TC.geo.transformPoint(t, rec.endX, rec.endY);
-        out.push(buildLine(rec, { X: Ep.x, Y: Ep.y }));
+        continue;
       }
+
+      if (!heightmap) {
+        const Ep = tp(rec.endX, rec.endY);
+        out.push(buildLine(rec, { X: Ep.x, Y: Ep.y }));
+        continue;
+      }
+
+      // Plain G0/G1 or a canned drill cycle (G81/82/83), with height-map
+      // compensation. A canned cycle has no continuous horizontal cut - it's
+      // a single target XY - so it gets one point-compensation, not a split.
+      const Ep = tp(rec.endX, rec.endY);
+      const isCanned = rec.effMotion === 81 || rec.effMotion === 82 || rec.effMotion === 83;
+      if (isCanned) {
+        const z = rec.endZ + heightmap.interpolate(Ep.x, Ep.y);
+        out.push(buildLine(rec, { X: Ep.x, Y: Ep.y, Z: z }));
+        continue;
+      }
+      const Sp = tp(rec.startX, rec.startY);
+      const dist = Math.hypot(Ep.x - Sp.x, Ep.y - Sp.y);
+      const segs = Math.max(1, Math.ceil(dist / heightmap.maxSegmentLength));
+      const synth = [];
+      for (let k = 1; k <= segs; k++) {
+        const r = k / segs;
+        const x = Sp.x + (Ep.x - Sp.x) * r, y = Sp.y + (Ep.y - Sp.y) * r;
+        const zBase = rec.startZ + (rec.endZ - rec.startZ) * r;
+        const z = zBase + heightmap.interpolate(x, y);
+        if (k === 1) synth.push(buildLine(rec, { X: x, Y: y, Z: z }));
+        else synth.push(`${rec.effMotion === 0 ? 'G0' : 'G1'} X${fmt(x)} Y${fmt(y)} Z${fmt(z)}`);
+      }
+      out.push(synth.join('\n'));
     }
     return out.join('\n') + '\n';
   }
