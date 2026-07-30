@@ -1,0 +1,656 @@
+<meta charset="utf-8">
+<title>PCB Test Generator — калибровка V-фрезы</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
+    --txt:#e6e9ef; --muted:#98a0ad; --acc:#5aa9e6; --cut:#eb5757; --eng:#5aa9e6;
+  }
+  @media (prefers-color-scheme: light){
+    :root{--bg:#f4f6fa;--panel:#fff;--panel2:#eef1f6;--line:#d8dee8;--txt:#1a1d24;--muted:#5b6572;--acc:#2b7fd0;}
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:13px/1.4 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt);}
+  .app{display:grid;grid-template-columns:340px 1fr;height:100vh}
+  .controls{overflow-y:auto;background:var(--panel);border-right:1px solid var(--line);padding:12px}
+  .view{display:flex;flex-direction:column;min-width:0}
+  h1{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11px;margin-bottom:10px}
+  fieldset{border:1px solid var(--line);border-radius:8px;margin:0 0 10px;padding:8px 10px 10px;background:var(--panel2)}
+  legend{padding:0 6px;font-weight:600;font-size:12px;display:flex;align-items:center;gap:6px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0}
+  .row label{color:var(--muted);flex:1;min-width:0}
+  .row input[type=number]{width:78px;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:5px;padding:3px 6px}
+  .row select{width:120px;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:5px;padding:3px 6px}
+  .toggle{transform:scale(1.1)}
+  .toolbar{display:flex;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--panel)}
+  button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:7px 12px;font-weight:600;cursor:pointer}
+  button.ghost{background:transparent;color:var(--txt);border:1px solid var(--line)}
+  button:hover{filter:brightness(1.08)}
+  #stats{color:var(--muted);font-size:11px;margin-left:auto;text-align:right}
+  .canvaswrap{flex:1;min-height:0;position:relative;background:var(--bg)}
+  canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+  .legend{position:absolute;left:10px;bottom:10px;font-size:11px;color:var(--muted);background:color-mix(in srgb,var(--panel) 80%,transparent);padding:6px 8px;border-radius:6px;border:1px solid var(--line)}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+  details.gcode{border-top:1px solid var(--line)}
+  details.gcode>summary{cursor:pointer;padding:6px 12px;color:var(--muted);font-size:12px}
+  pre#gout{margin:0;max-height:180px;overflow:auto;background:var(--panel2);padding:8px 12px;font:11px/1.35 ui-monospace,Consolas,monospace;color:var(--txt)}
+  .hint{font-size:10.5px;color:var(--muted);margin:2px 0 6px}
+  .warn{color:#e6a23c}
+</style>
+
+<div class="app">
+  <div class="controls" id="controls">
+    <h1>PCB Test Generator</h1>
+    <div class="sub">Калибровка V-фрезы: глубина прореза, ширина реза, минимальная дорожка, жёсткость X/Y. Диалект станка взят из рабочего <code>.nc</code>. См. также <a href="../index.html">PCB Registration Tool</a> (совмещение сторон).</div>
+
+    <fieldset>
+      <legend>Общие / станок</legend>
+      <div class="row"><label>Угол V-фрезы A, °</label><input type="number" id="vangle" value="30" step="1"></div>
+      <div class="row"><label>Подача рез, мм/мин</label><input type="number" id="feed_cut" value="150" step="10"></div>
+      <div class="row"><label>Подача плунж</label><input type="number" id="feed_plunge" value="30" step="5"></div>
+      <div class="row"><label>Подача гравировка</label><input type="number" id="feed_engrave" value="200" step="10"></div>
+      <div class="row"><label>Обороты S</label><input type="number" id="rpm" value="12000" step="500"></div>
+      <div class="row"><label>Z отвод (зазор)</label><input type="number" id="z_clear" value="0.5" step="0.1"></div>
+      <div class="row"><label>Z безопасн.</label><input type="number" id="z_safe" value="20" step="1"></div>
+      <div class="row"><label>Z гравировки</label><input type="number" id="z_engrave" value="-0.03" step="0.01"></div>
+      <div class="row"><label>Шаг сегмента, мм</label><input type="number" id="maxseg" value="0.25" step="0.05"></div>
+      <div class="hint">w(d)=t+2·d·tan(A/2). <span id="wnote"></span></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Движение (все тесты)</legend>
+      <div class="row"><label>Характер</label>
+        <select id="motion">
+          <option value="circles">окружности</option>
+          <option value="spiral">спираль</option>
+        </select>
+      </div>
+      <div class="hint">Спираль — один непрерывный проход (без подъёмов между кольцами); окружности — отдельные кольца (подъём+перенос+плунж каждое). Разная динамика станка. На спирали угол читается грубее — по целым виткам. Профиль (ниже) действует только в режиме «окружности».</div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Профиль пути (тест 3, режим «окружности»)</legend>
+      <div class="row"><label>Форма</label>
+        <select id="prof_type">
+          <option value="circle">круг</option>
+          <option value="poly">N-угольник</option>
+          <option value="sine">синусоида по кругу</option>
+        </select>
+      </div>
+      <div class="row" data-prof="poly"><label>Число углов N</label><input type="number" id="prof_N" value="6" step="1" min="3"></div>
+      <div class="row" data-prof="poly"><label>Радиус скругл. углов</label><input type="number" id="prof_cr" value="0.5" step="0.1" min="0"></div>
+      <div class="row" data-prof="sine"><label>Периодов за оборот k</label><input type="number" id="prof_k" value="8" step="1" min="1"></div>
+      <div class="row" data-prof="sine"><label>Амплитуда, мм</label><input type="number" id="prof_amp" value="0.2" step="0.05"></div>
+      <div class="hint">Круг = N-угольник с большим N. Волнистость/углы показывают динамику по X/Y.</div>
+      <div class="hint warn" id="prof_warn" style="display:none"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend><input type="checkbox" class="toggle" id="t1_on" checked> Тест 1 — глубина / гистерезис</legend>
+      <div class="row"><label>Мин. диаметр</label><input type="number" id="t1_minDia" value="10" step="1"></div>
+      <div class="row"><label>Колец / витков</label><input type="number" id="t1_N" value="5" step="1" min="1"></div>
+      <div class="row"><label>Шаг, мм</label><input type="number" id="t1_step" value="2" step="0.5"></div>
+      <div class="row"><label>Z верх (12ч)</label><input type="number" id="t1_zt" value="0" step="0.01"></div>
+      <div class="row"><label>Z низ (6ч)</label><input type="number" id="t1_zb" value="0.05" step="0.01"></div>
+      <div class="hint">Циферблат 24 засечки (15° каждая): 0 на 12ч → Z низ на 6ч. Правая половина = вход, левая = выход.</div>
+      <div class="row"><label>Угол входа (°от 12ч)</label><input type="number" id="t1_angIn" value="0" step="15"></div>
+      <div class="row"><label>Угол выхода (°от 12ч)</label><input type="number" id="t1_angOut" value="0" step="15"></div>
+      <div class="hint" id="t1_calc" style="font-weight:600">Введи угол появления реза (1 засечка = 15°) → глубина + гистерезис.</div>
+    </fieldset>
+
+    <fieldset>
+      <legend><input type="checkbox" class="toggle" id="t3_on" checked> Тест 2 — kerf + мин. дорожка (спираль)</legend>
+      <div class="row"><label>Глубина d</label><input type="number" id="t3_d" value="0.05" step="0.01"></div>
+      <div class="row"><label>Внешний диаметр</label><input type="number" id="t3_outDia" value="20" step="1"></div>
+      <div class="row"><label>Шаг витков центр</label><input type="number" id="t3_pin" value="0.1" step="0.05"></div>
+      <div class="row"><label>Шаг витков край</label><input type="number" id="t3_pout" value="1.0" step="0.1"></div>
+      <div class="hint">Спираль: считай полные витки от внешнего конца (вверху, 12ч) внутрь; дробь — по 24 засечкам (15°). Окружности: считай кольца от внешнего (целые витки). Напр. 5 витков + 90° = 5.25.</div>
+      <div class="row"><label>Витков до «дорожка исчезает»</label><input type="number" id="t3_turnsA" value="0" step="0.125"></div>
+      <div class="row"><label>Витков до «дорожка стабильна»</label><input type="number" id="t3_turnsB" value="0" step="0.125"></div>
+      <div class="hint" id="t3_calc" style="font-weight:600">Введи число витков от края → авторасчёт kerf и дорожки.</div>
+    </fieldset>
+
+    <fieldset>
+      <legend><input type="checkbox" class="toggle" id="t4_on" checked> Тест 3 — контроль дорожки</legend>
+      <div class="row"><label>Глубина d</label><input type="number" id="t4_d" value="0.05" step="0.01"></div>
+      <div class="row"><label>Мин. диаметр</label><input type="number" id="t4_minDia" value="10" step="1"></div>
+      <div class="row"><label>Число колец</label><input type="number" id="t4_N" value="5" step="1" min="2"></div>
+      <div class="row"><label>Мин. дорожка (изм.)</label><input type="number" id="t4_track" value="0.2" step="0.05"></div>
+      <div class="row"><label>Kerf (изм.)</label><input type="number" id="t4_kerf" value="0.2" step="0.05"></div>
+      <div class="hint">Шаг = дорожка + kerf (вычисляется). Проверка воспроизводимости.</div>
+    </fieldset>
+  </div>
+
+  <div class="view">
+    <div class="toolbar">
+      <button id="dl_nc">Скачать .nc</button>
+      <button class="ghost" id="dl_svg">Скачать .svg</button>
+      <button class="ghost" id="reset_layout">Сбросить раскладку</button>
+      <div id="stats"></div>
+    </div>
+    <div class="canvaswrap">
+      <canvas id="cv"></canvas>
+      <div class="legend">
+        <div><span class="sw" style="background:#eb5757"></span>рез (цвет = глубина)</div>
+        <div><span class="sw" style="background:#5aa9e6"></span>гравировка / подписи</div>
+        <div>перетаскивай тесты мышью</div>
+      </div>
+    </div>
+    <details class="gcode"><summary>G-код (превью)</summary><pre id="gout"></pre></details>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+// ---------- утилиты ----------
+const $ = id => document.getElementById(id);
+const num = id => parseFloat($(id).value);
+const TAU = Math.PI*2;
+function fmt(n){ let s=(+n).toFixed(3); if(s==="-0.000")s="0.000"; return s; }
+function fmtF(n){ return (+n).toFixed(1); }
+function dist(a,b){ return Math.hypot(a.x-b.x,a.y-b.y); }
+function lerp(a,b,t){ return {x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t}; }
+
+// ---------- мини штриховой шрифт (координаты 0..1, y вверх) ----------
+const GLYPH = {
+  "0":[[[0,0],[1,0],[1,1],[0,1],[0,0]]],
+  "1":[[[0.25,0.8],[0.5,1],[0.5,0]],[[0.2,0],[0.8,0]]],
+  "2":[[[0,1],[1,1],[1,0.5],[0,0.5],[0,0],[1,0]]],
+  "3":[[[0,1],[1,1],[1,0],[0,0]],[[0.1,0.5],[1,0.5]]],
+  "4":[[[0,1],[0,0.5],[1,0.5]],[[1,1],[1,0]]],
+  "5":[[[1,1],[0,1],[0,0.5],[1,0.5],[1,0],[0,0]]],
+  "6":[[[1,1],[0,1],[0,0],[1,0],[1,0.5],[0,0.5]]],
+  "7":[[[0,1],[1,1],[0.4,0]]],
+  "8":[[[0,0],[1,0],[1,1],[0,1],[0,0]],[[0,0.5],[1,0.5]]],
+  "9":[[[1,0],[1,1],[0,1],[0,0.5],[1,0.5]]],
+  ".":[[[0.4,0],[0.6,0],[0.6,0.12],[0.4,0.12],[0.4,0]]],
+  "-":[[[0.1,0.5],[0.9,0.5]]],
+  "T":[[[0,1],[1,1]],[[0.5,1],[0.5,0]]],
+  "X":[[[0,1],[1,0]],[[0,0],[1,1]]],
+  "Y":[[[0,1],[0.5,0.5]],[[1,1],[0.5,0.5]],[[0.5,0.5],[0.5,0]]],
+  "k":[[[0,1],[0,0]],[[0,0.4],[0.9,1]],[[0,0.4],[0.9,0]]],
+  "d":[[[1,1],[1,0],[0,0],[0,0.6],[1,0.6]]],
+  " ":[]
+};
+// вернуть массив полилиний (в мм) для строки, левый нижний угол в (x,y), высота h
+function textStrokes(str,x,y,h,rot){
+  rot=rot||0; const cw=h*0.62, gap=h*0.28; let cx=x; const out=[];
+  const cs=Math.cos(rot), sn=Math.sin(rot);
+  for(const ch of String(str)){
+    const g=GLYPH[ch]||GLYPH[" "];
+    for(const stroke of g){
+      const pl=[];
+      for(const p of stroke){
+        const ax=cx+p[0]*cw, ay=y+p[1]*h;
+        // поворот вокруг (x,y)
+        const rx=x+(ax-x)*cs-(ay-y)*sn, ry=y+(ax-x)*sn+(ay-y)*cs;
+        pl.push({x:rx,y:ry});
+      }
+      out.push(pl);
+    }
+    cx+=cw+gap;
+  }
+  return out;
+}
+function textWidth(str,h){ const cw=h*0.62, gap=h*0.28; return String(str).length*(cw+gap)-gap; }
+
+// ---------- профиль пути ----------
+let PROF={}; let MAXSEG=0.25; let AMP_BEST=0; let MOTION="circles"; // лучший ratio амплитуды; режим движения
+function subdivide(poly){
+  const out=[poly[0]];
+  for(let i=1;i<poly.length;i++){
+    const a=poly[i-1], b=poly[i], d=dist(a,b), n=Math.max(1,Math.ceil(d/MAXSEG));
+    for(let j=1;j<=n;j++) out.push(lerp(a,b,j/n));
+  }
+  return out;
+}
+function roundPolygon(verts,cr){
+  const n=verts.length, out=[];
+  for(let i=0;i<n;i++){
+    const c=verts[i], p=verts[(i-1+n)%n], q=verts[(i+1)%n];
+    let u1={x:p.x-c.x,y:p.y-c.y}, u2={x:q.x-c.x,y:q.y-c.y};
+    const l1=Math.hypot(u1.x,u1.y), l2=Math.hypot(u2.x,u2.y);
+    u1={x:u1.x/l1,y:u1.y/l1}; u2={x:u2.x/l2,y:u2.y/l2};
+    let dot=Math.max(-1,Math.min(1,u1.x*u2.x+u1.y*u2.y));
+    const half=Math.acos(dot)/2;
+    let d=Math.min(cr/Math.tan(half), 0.49*l1, 0.49*l2);
+    const effR=d*Math.tan(half);
+    const P1={x:c.x+u1.x*d,y:c.y+u1.y*d}, P2={x:c.x+u2.x*d,y:c.y+u2.y*d};
+    let bis={x:u1.x+u2.x,y:u1.y+u2.y}; const bl=Math.hypot(bis.x,bis.y);
+    if(bl<1e-9||!isFinite(effR)){ out.push(P1); out.push(P2); continue; }
+    bis={x:bis.x/bl,y:bis.y/bl};
+    const cen={x:c.x+bis.x*(d/Math.cos(half)), y:c.y+bis.y*(d/Math.cos(half))};
+    let a1=Math.atan2(P1.y-cen.y,P1.x-cen.x), a2=Math.atan2(P2.y-cen.y,P2.x-cen.x);
+    let da=a2-a1; while(da>Math.PI)da-=TAU; while(da<-Math.PI)da+=TAU;
+    const steps=Math.max(2,Math.ceil(Math.abs(da)*effR/MAXSEG));
+    out.push(P1);
+    for(let s=1;s<=steps;s++){ const aa=a1+da*s/steps; out.push({x:cen.x+effR*Math.cos(aa),y:cen.y+effR*Math.sin(aa)}); }
+  }
+  out.push(out[0]);
+  return out;
+}
+// точки профиля радиусом R (центр 0,0), замкнуто; x=R*sin, y=R*cos -> угол 0 = 12ч
+function profilePoints(R,ampOpt){
+  if(PROF.type==="sine"){
+    const amp = ampOpt!==undefined ? ampOpt : PROF.amp;
+    // разрешение: не меньше ~24 точек на период, независимо от k и R
+    const steps=Math.max(96,Math.ceil(TAU*R/MAXSEG),Math.ceil(PROF.k*24)), pts=[];
+    for(let i=0;i<=steps;i++){ const th=i/steps*TAU, rr=R+amp*Math.sin(PROF.k*th);
+      pts.push({x:rr*Math.sin(th),y:rr*Math.cos(th)}); }
+    return pts;
+  }
+  const N = PROF.type==="circle" ? Math.max(120,Math.ceil(TAU*R/MAXSEG)) : PROF.N;
+  const verts=[];
+  for(let i=0;i<N;i++){ const th=i/N*TAU; verts.push({x:R*Math.sin(th),y:R*Math.cos(th)}); }
+  if(PROF.type==="poly" && PROF.cr>0 && N>=3) return subdivide(roundPolygon(verts,PROF.cr));
+  verts.push(verts[0]);
+  return subdivide(verts);
+}
+
+// ---------- модель геометрии ----------
+// path: {pts:[{x,y,z}], kind:'cut'|'engrave'}
+function translatePath(pts,dx,dy){ return pts.map(p=>({x:p.x+dx,y:p.y+dy,z:p.z})); }
+
+// смещение замкнутой кривой (last==first) по внешней нормали на d — параллельная кривая.
+// перпендикулярный зазор между базой и результатом = d ВЕЗДЕ (не зависит от изгибов/k).
+function offsetClosed(pts,d){
+  if(!d) return pts.map(p=>({x:p.x,y:p.y}));
+  const uniq=pts.slice(0,-1), m=uniq.length, out=[];
+  for(let i=0;i<m;i++){
+    const a=uniq[(i-1+m)%m], b=uniq[i], c=uniq[(i+1)%m];
+    let tx=c.x-a.x, ty=c.y-a.y; const tl=Math.hypot(tx,ty)||1; tx/=tl; ty/=tl;
+    let nx=ty, ny=-tx;                       // нормаль к касательной
+    if(nx*b.x+ny*b.y<0){ nx=-nx; ny=-ny; }   // наружу (от центра 0,0)
+    out.push({x:b.x+nx*d, y:b.y+ny*d});
+  }
+  out.push(out[0]);
+  return out;
+}
+// count концентрических колец от базового радиуса r0 с шагом step (по нормали).
+// для синуса амплитуда ограничивается так, чтобы (а) перпенд. зазор оставался ~= step
+// (наклон волн не крал расстояние) и (б) сдвиг по нормали не самопересекался (кривизна).
+function concentricRings(r0,count,step){
+  let amp;
+  if(PROF.type==="sine"){
+    // клэмп по ПОЛНОМУ выносу до внешнего кольца (count-1)*step, иначе внешние кольца
+    // самопересекаются на изгибах. плюс наклон — чтобы перпенд. зазор не крал расстояние.
+    const maxOff=Math.max(step*(count-1),1e-3);
+    const safe=Math.min(PROF.amp, 0.5*r0/PROF.k, r0*r0/(PROF.k*PROF.k*maxOff));
+    amp=Math.max(0,safe);
+    const ratio = PROF.amp>1e-9 ? amp/PROF.amp : 1;   // насколько урезали на этой группе
+    if(ratio>AMP_BEST) AMP_BEST=ratio;                // берём самую благоприятную группу
+  }
+  const base=profilePoints(r0,amp), rings=[base];
+  for(let i=1;i<count;i++) rings.push(offsetClosed(base,i*step));
+  return rings;
+}
+function withZ(ring,z){ return ring.map(p=>({x:p.x,y:p.y,z})); }
+// простой круг (без профиля) — для тестов, где форма линии не важна (T1: меряем угол+радиус)
+function circlePoints(R){
+  const steps=Math.max(120,Math.ceil(TAU*R/MAXSEG)), pts=[];
+  for(let i=0;i<=steps;i++){ const th=i/steps*TAU; pts.push({x:R*Math.sin(th),y:R*Math.cos(th)}); }
+  return pts;
+}
+
+// ---------- построители тестов (центр 0,0), возвращают {cuts,engs,rx,ry} ----------
+function depthFrac(a){ a=((a%TAU)+TAU)%TAU; return a<=Math.PI ? a/Math.PI : (TAU-a)/Math.PI; }
+
+// спираль постоянного/переменного шага от rStart до rEnd; массив {th,r}
+function genSpiral(rStart,rEnd,pitchFn){
+  const stepsPerTurn=Math.round(TAU/0.12), dth=TAU/stepsPerTurn; // делит оборот нацело — каждый виток попадает точкой ровно в 0°
+  const pts=[]; let r=Math.max(rStart,1e-3), th=0; let guard=0;
+  while(r<rEnd && guard++<300000){ pts.push({th,r}); r+=Math.max(pitchFn(r),1e-3)/TAU*dth; th+=dth; }
+  return pts;
+}
+// 24 радиальных штриха вокруг outR (единый стиль T1/T2) + опц. подписи вверху/внизу; вернуть внешний радиус штриха
+function clockTicks24(engs,outR,EZ,labelTop,labelBottom,h){
+  const ti=outR+0.8, to=outR+1.6;
+  for(let k=0;k<24;k++){ const a=k*TAU/24, s=Math.sin(a), c=Math.cos(a);
+    engs.push({pts:[{x:ti*s,y:ti*c,z:EZ},{x:to*s,y:to*c,z:EZ}],kind:"engrave"}); }
+  if(labelTop!=null){ const w=textWidth(labelTop,h); for(const pl of textStrokes(labelTop,-w/2,to+0.4,h,0)) engs.push({pts:pl.map(p=>({x:p.x,y:p.y,z:EZ})),kind:"engrave"}); }
+  if(labelBottom!=null){ const w=textWidth(labelBottom,h); for(const pl of textStrokes(labelBottom,-w/2,-(to+0.4+h),h,0)) engs.push({pts:pl.map(p=>({x:p.x,y:p.y,z:EZ})),kind:"engrave"}); }
+  return to;
+}
+
+function buildTest1(C){
+  const cuts=[],engs=[]; const R0=C.t1_minDia/2, step=C.t1_step, N=C.t1_N, zt=C.t1_zt, zb=C.t1_zb;
+  const outR=R0+(N-1)*step;
+  // глубина зависит ТОЛЬКО от угла (циферблат) — одинаково для круга и спирали
+  const zf=(x,y)=>-(zt+(zb-zt)*depthFrac(Math.atan2(x,y)));
+  if(MOTION==="spiral"){
+    const pts=genSpiral(R0,outR,()=>step).map(q=>{ const x=q.r*Math.sin(q.th), y=q.r*Math.cos(q.th); return {x,y,z:zf(x,y)}; });
+    cuts.push({pts,kind:"cut"});
+  } else {
+    for(let i=0;i<N;i++){ const pts=circlePoints(R0+i*step).map(p=>({x:p.x,y:p.y,z:zf(p.x,p.y)})); cuts.push({pts,kind:"cut"}); }
+  }
+  const to=clockTicks24(engs,outR,C.z_engrave,"0",zb.toFixed(2),1.1);
+  addTitle(engs,"T1",0,-(to+2.2),C);
+  const rx=outR+2.4; return {cuts,engs,rx,ry:rx+2.6};
+}
+
+// интегрируем спираль: массив {th,r} от центра (th=0) наружу; шаг = функция радиуса
+function spiralData(pin,pout,R){
+  const pts=[]; let r=Math.max(1.0,pin), th=0; const dth=0.12; let guard=0;
+  while(r<R && guard++<200000){ pts.push({th,r}); const p=pin+(pout-pin)*(r/R); r+=p/TAU*dth; th+=dth; }
+  return {pts, thMax: pts.length? pts[pts.length-1].th : 0};
+}
+// шаг витков на расстоянии t ПОЛНЫХ ОБОРОТОВ от внешнего края (t=0 => край); null если за центром
+function pitchAtTurns(t,pin,pout,R){
+  const {pts,thMax}=spiralData(pin,pout,R); if(!pts.length) return null;
+  const th=thMax - t*TAU; if(th<pts[0].th) return null;
+  let r=pts[pts.length-1].r;
+  for(let i=1;i<pts.length;i++){ if(pts[i].th>=th){ const a=pts[i-1],b=pts[i],f=(th-a.th)/((b.th-a.th)||1); r=a.r+(b.r-a.r)*f; break; } }
+  return pin+(pout-pin)*r/R;
+}
+
+function buildTest3(C){
+  const cuts=[],engs=[]; const R=C.t3_outDia/2, pin=C.t3_pin, pout=C.t3_pout, z=-C.t3_d;
+  const {pts,thMax}=spiralData(pin,pout,R);
+  // радиус на th (pts.th возрастает)
+  const rAt=th=>{ if(th<=pts[0].th) return pts[0].r; for(let i=1;i<pts.length;i++){ if(pts[i].th>=th){ const a=pts[i-1],b=pts[i],f=(th-a.th)/((b.th-a.th)||1); return a.r+(b.r-a.r)*f; } } return pts[pts.length-1].r; };
+  if(MOTION==="spiral"){
+    const rot=thMax, cs=Math.cos(rot), sn=Math.sin(rot); // внешний конец — вверх (12ч)
+    cuts.push({pts:pts.map(q=>{ const x=q.r*Math.sin(q.th), y=q.r*Math.cos(q.th); return {x:x*cs-y*sn,y:x*sn+y*cs,z}; }),kind:"cut"});
+  } else {
+    // концентрические круги на ЦЕЛЫХ витках от края (зазор между соседними = шаг(r)); отсчёт по кольцам
+    for(let n=0;;n++){ const th=thMax-n*TAU; if(th<pts[0].th) break; cuts.push({pts:circlePoints(rAt(th)).map(p=>({x:p.x,y:p.y,z})),kind:"cut"}); }
+  }
+  const maxP=Math.max(pin,pout).toFixed(2), minP=Math.min(pin,pout).toFixed(2);
+  const to=clockTicks24(engs,R,C.z_engrave,maxP,minP,1.0);  // сверху макс. шаг витков, снизу мин.
+  addTitle(engs,"T2",0,-(to+2.2),C);
+  return {cuts,engs,rx:R+2.4, ry:R+4.8};
+}
+
+function buildTest4(C){
+  const cuts=[],engs=[]; const R0=C.t4_minDia/2, N=C.t4_N, step=C.t4_track+C.t4_kerf, z=-C.t4_d;
+  const outR=R0+(N-1)*step, h=1.0;
+  if(MOTION==="spiral"){   // один проход-спираль постоянного шага (профиль тут не применяется)
+    cuts.push({pts:genSpiral(R0,outR,()=>step).map(q=>({x:q.r*Math.sin(q.th),y:q.r*Math.cos(q.th),z})),kind:"cut"});
+  } else {
+    for(const ring of concentricRings(R0,N,step)) cuts.push({pts:withZ(ring,z),kind:"cut"});
+  }
+  // подписи: ширина медного кольца (цель = мин. дорожка) и глубина реза
+  addLbl(engs,C.t4_track.toFixed(2),0,-(outR+1.6),h,C,false);      // ширина дорожки
+  addLbl(engs,"d"+C.t4_d.toFixed(2),0,-(outR+3.0),h,C,false);      // глубина реза
+  addTitle(engs,"T3",0,-(outR+4.4),C);
+  return {cuts,engs,rx:outR+2, ry:outR+6.0};
+}
+
+function addLbl(engs,str,cx,y,h,C,below){
+  const w=textWidth(str,h); const yy = below ? y-h-0.4 : y;
+  for(const pl of textStrokes(str,cx-w/2,yy,h,0)) engs.push({pts:pl.map(p=>({x:p.x,y:p.y,z:C.z_engrave})),kind:"engrave"});
+}
+function addTitle(engs,str,cx,y,C){
+  const h=1.4, w=textWidth(str,h);
+  for(const pl of textStrokes(str,cx-w/2,y-h,h,0)) engs.push({pts:pl.map(p=>({x:p.x,y:p.y,z:C.z_engrave})),kind:"engrave"});
+}
+
+// ---------- сборка сцены ----------
+function readConfig(){
+  const C={};
+  ["vangle","feed_cut","feed_plunge","feed_engrave","rpm","z_clear","z_safe","z_engrave","maxseg"].forEach(k=>C[k]=num(k));
+  C.z_engrave=num("z_engrave");
+  ["t1_minDia","t1_N","t1_step","t1_zt","t1_zb","t1_angIn","t1_angOut",
+   "t3_d","t3_outDia","t3_pin","t3_pout","t3_turnsA","t3_turnsB",
+   "t4_d","t4_minDia","t4_N","t4_track","t4_kerf"].forEach(k=>C[k]=num(k));
+  C.on={t1:$("t1_on").checked,t3:$("t3_on").checked,t4:$("t4_on").checked};
+  PROF={type:$("prof_type").value, N:num("prof_N"), cr:num("prof_cr"), k:num("prof_k"), amp:num("prof_amp")};
+  MOTION=$("motion").value;
+  MAXSEG=Math.max(0.05,C.maxseg);
+  AMP_BEST=0;
+  return C;
+}
+
+// ручные позиции тестов (мм, центр теста); ключ = id теста; заполняется авто-раскладкой
+// при первом появлении теста и дальше сохраняется, пока тест не перетащат мышью
+let LAYOUT={};
+let RAW_TESTS=[]; // геометрия тестов без смещения (пересобирается в buildScene)
+let PLACED=[];     // {id,x,y,rx,ry} — для хит-теста при перетаскивании
+
+// поворот теста на угол (рад) вокруг его центра (0,0) — подписи/заголовок, торчащие
+// за пределы круга, уходят в углы, а не прямо вверх/вниз: компактнее на квадратной заготовке.
+// rx/ry пересчитываются из фактических точек (а не из исходных builder-оценок).
+function rotateTest(t,ang){
+  const cs=Math.cos(ang), sn=Math.sin(ang);
+  const rot=pts=>pts.map(p=>({x:p.x*cs-p.y*sn,y:p.x*sn+p.y*cs,z:p.z}));
+  const cuts=t.cuts.map(c=>({pts:rot(c.pts),kind:c.kind}));
+  const engs=t.engs.map(e=>({pts:rot(e.pts),kind:e.kind}));
+  let rx=0,ry=0;
+  for(const p of cuts.concat(engs)) for(const q of p.pts){ if(Math.abs(q.x)>rx)rx=Math.abs(q.x); if(Math.abs(q.y)>ry)ry=Math.abs(q.y); }
+  return {cuts,engs,rx,ry};
+}
+const TEST_ROT=Math.PI/4; // 45°
+
+function buildScene(C){
+  const tests=[];
+  if(C.on.t1) tests.push(Object.assign({id:"t1"},rotateTest(buildTest1(C),TEST_ROT)));
+  if(C.on.t3) tests.push(Object.assign({id:"t3"},rotateTest(buildTest3(C),TEST_ROT)));
+  if(C.on.t4) tests.push(Object.assign({id:"t4"},rotateTest(buildTest4(C),TEST_ROT)));
+  // авто-раскладка в ряды с переносом — только для тестов без сохранённой ручной позиции
+  const gap=6, maxRow=90;
+  const rowH=tests.reduce((m,t)=>Math.max(m,2*t.ry),0)+gap;
+  let cursor=0, row=0;
+  for(const t of tests){
+    if(!LAYOUT[t.id]){
+      if(cursor>0 && cursor+2*t.rx>maxRow){ row++; cursor=0; }
+      LAYOUT[t.id]={x:cursor+t.rx,y:-row*rowH};
+      cursor=cursor+2*t.rx+gap;
+    }
+  }
+  RAW_TESTS=tests;
+  return composeScene();
+}
+// применяет текущие LAYOUT-смещения к RAW_TESTS без пересборки геометрии — дёшево, для перетаскивания
+function composeScene(){
+  const cuts=[],engs=[]; PLACED=[];
+  for(const t of RAW_TESTS){
+    const p=LAYOUT[t.id]||{x:0,y:0};
+    for(const c of t.cuts) cuts.push({pts:translatePath(c.pts,p.x,p.y),kind:"cut"});
+    for(const e of t.engs) engs.push({pts:translatePath(e.pts,p.x,p.y),kind:"engrave"});
+    PLACED.push({id:t.id,x:p.x,y:p.y,rx:t.rx,ry:t.ry});
+  }
+  return {cuts,engs};
+}
+
+// ---------- G-код ----------
+let lastXShift=0, lastYShift=0; // величина сдвига нуля по X/Y (для отображения в статистике)
+function genGcode(C,scene){
+  const L=[];
+  // самая нижняя/левая точка сцены -> туда сдвигаем X0/Y0: удобно базировать заготовку по её краю
+  let minX=Infinity,minY=Infinity;
+  for(const p of scene.cuts.concat(scene.engs)) for(const q of p.pts){ if(q.x<minX) minX=q.x; if(q.y<minY) minY=q.y; }
+  const dX = isFinite(minX) ? -minX : 0;
+  const dY = isFinite(minY) ? -minY : 0;
+  lastXShift = dX; lastYShift = dY;
+  const sx = x=>x+dX, sy = y=>y+dY;
+  L.push("T1","G17","G21","G90","G0Z"+fmt(C.z_safe),"G0X0.000Y0.000","S"+Math.round(C.rpm)+"M3");
+  const emit=(path,plungeFeed,cutFeed)=>{
+    if(!path.pts.length) return;
+    const p0=path.pts[0];
+    L.push("G0Z"+fmt(C.z_clear));
+    L.push("G0X"+fmt(sx(p0.x))+"Y"+fmt(sy(p0.y)));
+    L.push("G1Z"+fmt(p0.z)+"F"+fmtF(plungeFeed));
+    let lx=sx(p0.x),ly=sy(p0.y),lz=p0.z,first=true;
+    for(let i=1;i<path.pts.length;i++){
+      const p=path.pts[i]; const px=sx(p.x), py=sy(p.y); let s="G1";
+      if(px!==lx) s+="X"+fmt(px);
+      if(py!==ly) s+="Y"+fmt(py);
+      if(p.z!==lz) s+="Z"+fmt(p.z);
+      if(s==="G1") continue;
+      if(first){ s+="F"+fmtF(cutFeed); first=false; }
+      L.push(s); lx=px; ly=py; lz=p.z;
+    }
+  };
+  for(const p of scene.cuts) emit(p,C.feed_plunge,C.feed_cut);
+  for(const p of scene.engs) emit(p,C.feed_plunge,C.feed_engrave);
+  L.push("G0Z"+fmt(C.z_clear),"M5","G0Z"+fmt(C.z_safe),"G0X0.000Y0.000","M2");
+  return L.join("\n")+"\n";
+}
+
+// ---------- SVG ----------
+function genSvg(scene,bb){
+  const pad=3, w=bb.w+2*pad, h=bb.h+2*pad;
+  const tx=x=>(x-bb.x0+pad).toFixed(3), ty=y=>(bb.h-(y-bb.y0)+pad).toFixed(3);
+  let s=`<svg xmlns="http://www.w3.org/2000/svg" width="${w}mm" height="${h}mm" viewBox="0 0 ${w} ${h}">`;
+  s+=`<rect width="${w}" height="${h}" fill="white"/>`;
+  const poly=(p,col,wd)=>{ let d="M"+tx(p.pts[0].x)+" "+ty(p.pts[0].y); for(let i=1;i<p.pts.length;i++)d+="L"+tx(p.pts[i].x)+" "+ty(p.pts[i].y); return `<path d="${d}" fill="none" stroke="${col}" stroke-width="${wd}"/>`; };
+  for(const p of scene.cuts) s+=poly(p,"#c0392b",0.12);
+  for(const p of scene.engs) s+=poly(p,"#2b7fd0",0.1);
+  s+="</svg>"; return s;
+}
+
+// ---------- превью canvas ----------
+const cv=$("cv"), ctx=cv.getContext("2d");
+let SCENE=null, BB=null;
+let TSC=1,TOX=0,TOY=0,TRECTH=0; // текущая трансформация экран<->мм (обновляется в render())
+function bbox(scene){
+  let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
+  const all=scene.cuts.concat(scene.engs);
+  for(const p of all) for(const q of p.pts){ if(q.x<x0)x0=q.x; if(q.y<y0)y0=q.y; if(q.x>x1)x1=q.x; if(q.y>y1)y1=q.y; }
+  if(x0>x1){x0=y0=0;x1=y1=10;}
+  return {x0,y0,x1,y1,w:x1-x0,h:y1-y0};
+}
+function depthColor(z,maxd){
+  const d=Math.min(1,Math.max(0,(-z)/(maxd||0.001)));
+  const r=Math.round(242+(235-242)*d), g=Math.round(201+(87-201)*d), b=Math.round(76+(87-76)*d);
+  return `rgb(${r},${g},${b})`;
+}
+function render(){
+  const dpr=window.devicePixelRatio||1;
+  const rect=cv.parentElement.getBoundingClientRect();
+  cv.width=rect.width*dpr; cv.height=rect.height*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,rect.width,rect.height);
+  if(!SCENE||!BB) return;
+  const pad=24;
+  const sc=Math.min((rect.width-2*pad)/(BB.w||1),(rect.height-2*pad)/(BB.h||1));
+  const ox=pad+(rect.width-2*pad-BB.w*sc)/2, oy=pad+(rect.height-2*pad-BB.h*sc)/2;
+  const X=x=>ox+(x-BB.x0)*sc, Y=y=>rect.height-(oy+(y-BB.y0)*sc); // flip Y
+  TSC=sc; TOX=ox; TOY=oy; TRECTH=rect.height;
+  // максимальная глубина для цвета
+  let maxd=0.001; for(const p of SCENE.cuts) for(const q of p.pts) maxd=Math.max(maxd,-q.z);
+  // рез
+  ctx.lineWidth=1.4;
+  for(const p of SCENE.cuts){
+    for(let i=1;i<p.pts.length;i++){
+      const a=p.pts[i-1],b=p.pts[i];
+      ctx.strokeStyle=depthColor((a.z+b.z)/2,maxd);
+      ctx.beginPath(); ctx.moveTo(X(a.x),Y(a.y)); ctx.lineTo(X(b.x),Y(b.y)); ctx.stroke();
+    }
+  }
+  // гравировка
+  ctx.strokeStyle="#5aa9e6"; ctx.lineWidth=1;
+  for(const p of SCENE.engs){
+    ctx.beginPath(); ctx.moveTo(X(p.pts[0].x),Y(p.pts[0].y));
+    for(let i=1;i<p.pts.length;i++) ctx.lineTo(X(p.pts[i].x),Y(p.pts[i].y));
+    ctx.stroke();
+  }
+  // масштабная линейка 5мм
+  const barMM=5, bx=16, by=rect.height-16;
+  ctx.strokeStyle=getComputedStyle(document.body).color; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(bx,by); ctx.lineTo(bx+barMM*sc,by); ctx.stroke();
+  ctx.fillStyle=ctx.strokeStyle; ctx.font="11px system-ui";
+  ctx.fillText("5 мм",bx,by-4);
+}
+
+// ---------- пересчёт ----------
+let lastGcode="";
+function recompute(){
+  const C=readConfig();
+  // подсказка w(d)
+  const tanH=Math.tan(C.vangle*Math.PI/360);
+  $("wnote").textContent=`tan(A/2)=${tanH.toFixed(3)}; при d=0.05 прирост ширины ${(2*0.05*tanH).toFixed(3)} мм.`;
+  SCENE=buildScene(C); BB=bbox(SCENE);
+  lastGcode=genGcode(C,SCENE);
+  $("gout").textContent=lastGcode.split("\n").slice(0,120).join("\n")+"\n…";
+  // статистика
+  let paths=SCENE.cuts.length, len=0;
+  for(const p of SCENE.cuts) for(let i=1;i<p.pts.length;i++) len+=Math.hypot(p.pts[i].x-p.pts[i-1].x,p.pts[i].y-p.pts[i-1].y);
+  const tmin=(len/C.feed_cut).toFixed(1);
+  $("stats").innerHTML=`габарит ${BB.w.toFixed(1)}×${BB.h.toFixed(1)} мм · резов ${paths} · длина ${len.toFixed(0)} мм · ~${tmin} мин · X0Y0 сдвинут на ${lastXShift.toFixed(2)},${lastYShift.toFixed(2)} мм (край заготовки)`;
+  render();
+  // предупреждение: даже самые крупные кольца не тянут заданную амплитуду при таком k
+  const pw=$("prof_warn");
+  if(PROF.type==="sine" && PROF.amp>1e-6 && AMP_BEST<0.6){ pw.style.display="block";
+    pw.textContent=`⚠ При k=${PROF.k} профиль слишком частый: амплитуда урезана до ~${(AMP_BEST*PROF.amp).toFixed(2)} мм (из ${PROF.amp} мм), иначе зазор между кольцами проваливался бы из-за изгибов. Уменьшите k.`; }
+  else pw.style.display="none";
+  // автокалькулятор T2 (спираль): витки от края → шаг → kerf/дорожка
+  const cc=$("t3_calc"), R2=C.t3_outDia/2;
+  const tA=C.t3_turnsA, tB=C.t3_turnsB;   // A: дорожка исчезает (pitch=kerf); B: дорожка стабильна
+  const pA = tA>0 ? pitchAtTurns(tA,C.t3_pin,C.t3_pout,R2) : null;
+  const pB = tB>0 ? pitchAtTurns(tB,C.t3_pin,C.t3_pout,R2) : null;
+  if(tA>0 && pA===null){ cc.innerHTML=`<span class="warn">Витков больше, чем есть в спирали — уменьши число или сузь шаг центр/край.</span>`; }
+  else if(pA!==null){
+    const kerf=pA; let s=`kerf ≈ <b>${kerf.toFixed(3)} мм</b>`;
+    if(pB!==null){ const track=Math.max(0,pB-kerf); s+=` · мин. дорожка ≈ <b>${track.toFixed(3)} мм</b>`; s+=` <span style="color:var(--muted);font-weight:400">(шаг T3 = ${(track+kerf).toFixed(3)})</span>`; }
+    else s+=` · введи ещё витки стабильной дорожки`;
+    cc.innerHTML=s;
+  } else cc.textContent="Введи число витков от края → авторасчёт kerf и дорожки.";
+  // калькулятор T1: угол (° от 12ч) → глубина; гистерезис = |вход − выход|
+  const c1=$("t1_calc"), dep=deg=>C.t1_zt+(C.t1_zb-C.t1_zt)*Math.min(Math.max(deg,0),180)/180;
+  const aIn=C.t1_angIn, aOut=C.t1_angOut;
+  if(aIn>0||aOut>0){
+    let s=[];
+    if(aIn>0) s.push(`вход d≈<b>${dep(aIn).toFixed(3)}</b>`);
+    if(aOut>0) s.push(`выход d≈<b>${dep(aOut).toFixed(3)}</b>`);
+    if(aIn>0&&aOut>0) s.push(`гистерезис≈<b>${Math.abs(dep(aIn)-dep(aOut)).toFixed(3)}</b> мм`);
+    c1.innerHTML=s.join(" · ");
+  } else c1.textContent="Введи угол появления реза (1 засечка = 15°) → глубина + гистерезис.";
+  // показать/скрыть поля профиля
+  const pt=$("prof_type").value;
+  document.querySelectorAll("[data-prof]").forEach(el=> el.style.display = (el.getAttribute("data-prof")===pt?"flex":"none"));
+}
+
+function download(name,text,mime){
+  const b=new Blob([text],{type:mime||"text/plain"}); const u=URL.createObjectURL(b);
+  const a=document.createElement("a"); a.href=u; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(u),1000);
+}
+$("dl_nc").onclick=()=>download("pcb-test.nc",lastGcode,"text/plain");
+$("dl_svg").onclick=()=>download("pcb-test.svg",genSvg(SCENE,{x0:BB.x0,y0:BB.y0,w:BB.w,h:BB.h}),"image/svg+xml");
+$("reset_layout").onclick=()=>{ LAYOUT={}; recompute(); };
+
+// ---------- перетаскивание тестов мышью ----------
+function screenToWorld(px,py){
+  return { x:(px-TOX)/TSC+BB.x0, y:((TRECTH-py)-TOY)/TSC+BB.y0 };
+}
+function hitTestPlaced(wx,wy){
+  for(let i=PLACED.length-1;i>=0;i--){
+    const t=PLACED[i];
+    if(Math.abs(wx-t.x)<=t.rx && Math.abs(wy-t.y)<=t.ry) return t;
+  }
+  return null;
+}
+let DRAG=null;
+cv.addEventListener("pointerdown",e=>{
+  if(!BB) return;
+  const r=cv.getBoundingClientRect();
+  const w=screenToWorld(e.clientX-r.left,e.clientY-r.top);
+  const hit=hitTestPlaced(w.x,w.y);
+  if(!hit) return;
+  DRAG={id:hit.id,dx:w.x-hit.x,dy:w.y-hit.y};
+  cv.setPointerCapture(e.pointerId);
+  cv.style.cursor="grabbing";
+});
+cv.addEventListener("pointermove",e=>{
+  if(!BB) return;
+  const r=cv.getBoundingClientRect();
+  const w=screenToWorld(e.clientX-r.left,e.clientY-r.top);
+  if(DRAG){
+    LAYOUT[DRAG.id]={x:w.x-DRAG.dx,y:w.y-DRAG.dy};
+    SCENE=composeScene(); BB=bbox(SCENE); render();
+  } else {
+    cv.style.cursor=hitTestPlaced(w.x,w.y)?"grab":"default";
+  }
+});
+window.addEventListener("pointerup",e=>{
+  if(!DRAG) return;
+  DRAG=null; cv.style.cursor="default";
+  recompute(); // пересчитать G-код/статистику с новой раскладкой
+});
+
+// слушатели
+document.getElementById("controls").addEventListener("input",recompute);
+window.addEventListener("resize",render);
+recompute();
+</script>
