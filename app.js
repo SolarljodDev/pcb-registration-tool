@@ -229,13 +229,20 @@
     applyLayerVisualState(layerNum);
   }
 
+  // Both layers preview the same computed transform. The board itself sits on
+  // the table rotated/offset (that's what the ref points measured) - showing
+  // layer 1 "as drawn" while only layer 2 flies off to match is what actually
+  // looked wrong, since in reality layer 1's own features are sitting at that
+  // same rotated/offset location too. Moving both together keeps their
+  // relative overlay identical to the untransformed view (as expected - a
+  // rigid transform of the whole scene) while placing the whole pair in real
+  // machine coordinates instead of leaving layer 1 pinned to file coordinates.
   function applyLayerVisualState(layerNum) {
     const st = state.layers[layerNum];
     st.groupEl.style.display = st.visible ? '' : 'none';
     st.groupEl.style.opacity = String(st.opacity);
-    if (layerNum === 2) {
-      st.groupEl.setAttribute('transform', st.transform ? affineToSvgTransform(st.transform) : '');
-    }
+    const t = state.layers[2].transform;
+    st.groupEl.setAttribute('transform', t ? affineToSvgTransform(t) : '');
   }
 
   function affineToSvgTransform(t) {
@@ -498,6 +505,7 @@
   function applyFit(fit) {
     state.transformResult = fit;
     state.layers[2].transform = fit.t;
+    applyLayerVisualState(1);
     applyLayerVisualState(2);
     renderTransformResult(fit);
     updateTransformBadge();
@@ -537,6 +545,7 @@
   function resetTransform() {
     state.transformResult = null;
     state.layers[2].transform = null;
+    applyLayerVisualState(1);
     applyLayerVisualState(2);
     $('transform-result').innerHTML = '';
     updateTransformBadge();
