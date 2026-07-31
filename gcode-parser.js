@@ -99,6 +99,11 @@ TC.gcode = (function () {
     let motion = null;
     let distMode = 'abs';
     let curX = 0, curY = 0, curZ = 0;
+    let sawXY = false; // becomes true once a real X/Y word has appeared - guards
+                        // against treating a Z-only move before that (e.g. the
+                        // near-universal safety-height "G0 Z..." at the very top
+                        // of a file, before any XY has ever been given) as a
+                        // drilled hole at the parser's arbitrary (0,0) default
     const drillXY = new Set(); // dedupes vertical-only (Z) moves at the same XY
 
     for (let li = 0; li < rawLines.length; li++) {
@@ -158,7 +163,7 @@ TC.gcode = (function () {
       } else if (hasXY && (effMotion === 81 || effMotion === 82 || effMotion === 83)) {
         entities.push({ id: id++, type: 'point', layer: 'gcode', x: newX, y: newY });
         drillXY.add(startX.toFixed(6) + ',' + startY.toFixed(6));
-      } else if (!hasXY && wz && effMotion !== 2 && effMotion !== 3) {
+      } else if (!hasXY && wz && sawXY && effMotion !== 2 && effMotion !== 3) {
         // Vertical-only move (plunge or retract) at a fixed XY - typically a
         // drilled hole even without a canned cycle. One reference point per
         // distinct location (dedup covers plunge+retract at the same spot).
@@ -169,7 +174,7 @@ TC.gcode = (function () {
         }
       }
 
-      if (hasXY) { curX = newX; curY = newY; }
+      if (hasXY) { curX = newX; curY = newY; sawXY = true; }
       curZ = newZ;
       lines.push(rec);
     }

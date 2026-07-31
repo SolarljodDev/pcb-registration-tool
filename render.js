@@ -172,7 +172,15 @@ TC.render = (function () {
       if (!entity.closed) addHitStroke(p);
       g.appendChild(p);
     } else if (entity.type === 'point') {
-      const c = el('circle', { cx: entity.x, cy: entity.y, r: 0.6, fill: 'currentColor', stroke: 'none', 'pointer-events': 'all' });
+      // Z-movement markers (drilled holes / vertical-only moves - see
+      // gcode-parser.js and dxf-parser.js) get the same fixed-screen-size
+      // treatment as heightmap dots (createHeightmapPoint): radius from the
+      // current zoom so they read as a constant few px regardless of board
+      // size/zoom level, instead of a fixed mm radius that balloons on a
+      // small, heavily-zoomed-in board.
+      const pxRadius = 3;
+      const r = opts.zoom ? pxRadius / opts.zoom : 0.6;
+      const c = el('circle', { cx: entity.x, cy: entity.y, r, fill: 'currentColor', stroke: 'none', 'pointer-events': 'all' });
       g.appendChild(c);
     }
     return g;
@@ -218,9 +226,23 @@ TC.render = (function () {
   // transform first, so this stays a plain circle even under a sheared/
   // reflected transform instead of rendering as a distorted ellipse).
   // status: 'pending' | 'measured' | 'excluded'. zNorm (0..1) colors 'measured'.
-  function createHeightmapPoint(x, y, status, zNorm) {
-    const g = el('g', { class: 'tc-heightmap-point tc-hm-' + status, 'pointer-events': 'none' });
-    const s = 1.1;
+  // `zoom` is the viewport's screen-px-per-world-unit factor (world coords
+  // are mm) - the marker radius is computed from it so the dot always reads
+  // as the same size on screen (a few px) regardless of how small the board
+  // is or how far the view is zoomed in, instead of a fixed mm radius that
+  // balloons on a small, heavily-zoomed-in board.
+  // `opts.orderIdx` tags the marker so clicks can be traced back to its
+  // index in the scan order (see app.js selection/re-measure handling);
+  // `opts.selected` draws an extra selection-colored ring around it.
+  function createHeightmapPoint(x, y, status, zNorm, zoom, opts) {
+    opts = opts || {};
+    const g = el('g', {
+      class: 'tc-heightmap-point tc-hm-' + status + (opts.selected ? ' tc-hm-selected' : ''),
+      'pointer-events': 'all',
+    });
+    if (opts.orderIdx != null) g.setAttribute('data-order-idx', opts.orderIdx);
+    const pxRadius = 3;
+    const s = zoom ? pxRadius / zoom : 1.1;
     if (status === 'excluded') {
       g.appendChild(el('line', { x1: x - s, y1: y - s, x2: x + s, y2: y + s, 'vector-effect': 'non-scaling-stroke' }));
       g.appendChild(el('line', { x1: x - s, y1: y + s, x2: x + s, y2: y - s, 'vector-effect': 'non-scaling-stroke' }));
@@ -228,7 +250,28 @@ TC.render = (function () {
       const fill = status === 'measured' ? heightColor(zNorm == null ? 0.5 : zNorm) : 'none';
       g.appendChild(el('circle', { cx: x, cy: y, r: s, fill, 'vector-effect': 'non-scaling-stroke' }));
     }
+    if (opts.selected) {
+      g.appendChild(el('circle', { cx: x, cy: y, r: s * 2.2, fill: 'none', class: 'tc-hm-select-ring', 'vector-effect': 'non-scaling-stroke' }));
+    }
     return g;
+  }
+
+  // Highlights the point currently being probed during a live scan - a
+  // green ring (same color as the board outline highlight) around it.
+  function createHeightmapCurrentRing(x, y, zoom) {
+    const pxRadius = 6;
+    const r = zoom ? pxRadius / zoom : 2.2;
+    return el('circle', { cx: x, cy: y, r, class: 'tc-hm-current-ring', fill: 'none', 'vector-effect': 'non-scaling-stroke', 'pointer-events': 'none' });
+  }
+
+  // Delaunay mesh overlay (purely cosmetic - COMSOL-style triangulation
+  // preview of the scan points). `edges`: [{x1,y1,x2,y2}] in world
+  // coordinates, from TC.heightmap.triangulateEdges. All edges are combined
+  // into a single <path> (one element instead of hundreds of <line>s).
+  function createTriangulationMesh(edges) {
+    let d = '';
+    for (const e of edges) d += `M${e.x1} ${e.y1}L${e.x2} ${e.y2}`;
+    return el('path', { class: 'tc-tri-mesh', d, fill: 'none', 'vector-effect': 'non-scaling-stroke', 'pointer-events': 'none' });
   }
 
   // Highlight for the auto/manually-detected board outline or an excluded
@@ -285,6 +328,6 @@ TC.render = (function () {
 
   return {
     entityBBox, unionBBox, computeEntityCenter, buildEntityGroup, createMarker, createHighlightRing, createViewport, NS,
-    heightColor, createHeightmapPoint, createShapeHighlight,
+    heightColor, createHeightmapPoint, createHeightmapCurrentRing, createShapeHighlight, createTriangulationMesh,
   };
 })();

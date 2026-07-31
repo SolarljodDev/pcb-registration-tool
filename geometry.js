@@ -127,6 +127,47 @@ TC.geo = (function () {
     };
   }
 
+  // The mirror line an orientation-reversing affine reflects about, as
+  // { dir, value }: 'x' means the vertical line x = value, 'y' the horizontal
+  // line y = value. A point and its image straddle that line, so their midpoint
+  // sits on it - `pivot` only seeds that midpoint. An exact reflection gives the
+  // same line from any seed, but the residual rotation of a real fit swings the
+  // estimate the further out the seed sits, so pass the centroid of the measured
+  // points. Returns null when t does not reverse orientation.
+  //
+  // The direction is picked so the leftover rotation stays under 90 deg (the
+  // two choices differ by exactly 180 deg) - a board is never re-clamped upside
+  // down. This is an estimate: prefer the axis the CAM actually mirrored the
+  // bottom side about, if it is known. See removeReflection.
+  function reflectionAxis(t, pivot) {
+    if (t.a * t.d - t.b * t.c >= 0) return null;
+    const px = pivot && pivot.x != null ? pivot.x : 0;
+    const py = pivot && pivot.y != null ? pivot.y : 0;
+    const img = transformPoint(t, px, py);
+    const dir = (t.d - t.a) < 0 ? 'y' : 'x';
+    return { dir, value: dir === 'x' ? (px + img.x) / 2 : (py + img.y) / 2 };
+  }
+
+  // Strips the mirror out of an affine fitted on a flipped board, keeping the
+  // rotation / stretch / shear / offset part: returns t composed with a mirror
+  // about `axis`, which cancels the flip already baked into the geometry.
+  //
+  // `axis` ({ dir, value }, see reflectionAxis) must be the line the geometry
+  // was actually mirrored about, otherwise the result is off by TWICE the
+  // distance between the two lines - composing two mirrors about parallel lines
+  // is a pure translation. That error is a constant shift over the whole board
+  // and is independent of how well the ref points were measured. When `axis` is
+  // omitted it is estimated from t itself, which is only as good as the fit.
+  function removeReflection(t, pivot, axis) {
+    if (t.a * t.d - t.b * t.c >= 0) return { ...t };
+    const ax = (axis && (axis.dir === 'x' || axis.dir === 'y') && Number.isFinite(axis.value))
+      ? axis : reflectionAxis(t, pivot);
+    const k2 = 2 * ax.value;
+    // Mirror about x = k: (x,y) -> (k2 - x, y); about y = k: (x,y) -> (x, k2 - y).
+    if (ax.dir === 'x') return { a: -t.a, b: t.b, c: -t.c, d: t.d, tx: t.a * k2 + t.tx, ty: t.c * k2 + t.ty };
+    return { a: t.a, b: -t.b, c: t.c, d: -t.d, tx: t.b * k2 + t.tx, ty: t.d * k2 + t.ty };
+  }
+
   function polygonArea(points) {
     let a = 0;
     for (let i = 0; i < points.length; i++) {
@@ -134,6 +175,32 @@ TC.geo = (function () {
       a += p1.x * p2.y - p2.x * p1.y;
     }
     return a / 2;
+  }
+
+  // Andrew's monotone chain convex hull. Returns a CCW loop (no repeated
+  // closing point) with collinear edge points dropped. Used to synthesize a
+  // board outline by "shrink-wrapping" scattered geometry (toolpaths, open
+  // polylines) that has no closed shape to auto-detect.
+  function convexHull(points) {
+    const pts = points
+      .slice()
+      .sort((p1, p2) => (p1.x - p2.x) || (p1.y - p2.y))
+      .filter((p, i, arr) => i === 0 || p.x !== arr[i - 1].x || p.y !== arr[i - 1].y);
+    if (pts.length < 3) return pts;
+
+    const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    const buildHalf = (arr) => {
+      const half = [];
+      for (const p of arr) {
+        while (half.length >= 2 && cross(half[half.length - 2], half[half.length - 1], p) <= 0) half.pop();
+        half.push(p);
+      }
+      half.pop();
+      return half;
+    };
+    const lower = buildHalf(pts);
+    const upper = buildHalf(pts.slice().reverse());
+    return lower.concat(upper);
   }
 
   // Ray-casting point-in-polygon test. `points` is a closed loop (last point
@@ -427,7 +494,7 @@ TC.geo = (function () {
 
   return {
     solveLinearSystem, fitAffine, identityTransform, transformPoint,
-    svd2x2, decompose, polygonArea, polygonCentroid,
+    svd2x2, decompose, reflectionAxis, removeReflection, polygonArea, polygonCentroid, convexHull,
     pointInPolygon, pointSegmentDist, distToPolygon,
     bulgeToArc, sampleArc, flattenPolyline, transformCircle, transformArc,
     ellipsePoint, transformEllipse, transformEntity, transformPolylinePoints,

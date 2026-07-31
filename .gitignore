@@ -1,2 +1,6 @@
 node_modules/
 package-lock.json
+
+# Measured reference points (per-board, exported from the app) - real
+# machine calibration data, not project source.
+measurements/

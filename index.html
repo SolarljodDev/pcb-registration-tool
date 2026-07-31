@@ -70,6 +70,9 @@
           </table>
           <div class="row" style="margin-top:6px;">
             <button id="btn-add-manual">+ добавить вручную</button>
+            <button id="btn-export-ref" disabled>Экспорт CSV</button>
+            <button id="btn-import-ref">Импорт CSV</button>
+            <input type="file" id="ref-csv-input" class="file-input-native" accept=".csv,text/csv">
           </div>
           <div class="hint">
             Номинальные X/Y — координаты реперной точки из чертежа (клик по фигуре). Факт. X/Y — координаты этой же точки,
@@ -80,6 +83,7 @@
             (розовым кольцом) и делает её текущей для кнопки «Сместить по выбранной точке» ниже.
           </div>
           <div class="hint" id="ref-count-hint"></div>
+          <div class="hint">Импорт понимает свой же экспортный CSV (с заголовком и номером точки или без них, ';' или ',' как разделитель, точка как десятичный разделитель) — заменяет текущую таблицу.</div>
         </div>
       </details>
 
@@ -94,6 +98,29 @@
             <button id="btn-offset-only" disabled style="width:100%;">Сместить по выбранной точке (без поворота)</button>
           </div>
           <div class="hint">Простое смещение X/Y по одной точке, без поворота/масштаба/сдвига — выберите точку кликом по строке в таблице выше (нужны заполненные ном. и факт. координаты).</div>
+          <label class="checkbox-row" style="margin-top:8px;"><input type="checkbox" id="no-flip-layer2" checked> не переворачивать слой 2</label>
+          <div class="hint">
+            Слой 1 (верх) фрезеруется первым, после переворота он лежит лицом вниз — зеркальное отражение относится
+            именно к нему. Слой 2 смотрит вверх на шпиндель, и его файл уже начерчен в этой ориентации, поэтому
+            отражение из преобразования для него вырезается: остаются только поворот, растяжение/сдвиг по осям и
+            смещение. Это влияет и на превью слоя 2, и на экспорт. Снимите галочку, чтобы применять к слою 2
+            рассчитанную матрицу как есть, вместе с отражением.
+          </div>
+          <div class="row" style="margin-top:6px;">
+            <select id="flip-axis-mode" style="flex:1;">
+              <option value="auto" selected>ось переворота: авто (из реперов)</option>
+              <option value="y">ось переворота: горизонтальная, Y =</option>
+              <option value="x">ось переворота: вертикальная, X =</option>
+            </select>
+            <input type="number" step="any" id="flip-axis-value" style="width:96px;" placeholder="—" disabled>
+          </div>
+          <div class="hint">
+            Ось, относительно которой ваш CAM зеркалил низ платы. В режиме «авто» она оценивается по реперным точкам,
+            и её погрешность даёт постоянное смещение слоя 2 <b>вдвое</b> больше ошибки оси — если слои 1 и 2 на экране
+            не совпадают на одну и ту же величину по всей плате, дело именно в этом. Задайте ось числом (обычно это
+            центр платы или край заготовки в координатах чертежа) — тогда слои сойдутся точно, независимо от качества
+            измерения реперов. Оценка «авто» для сравнения показывается в результате ниже.
+          </div>
           <div id="transform-result" style="margin-top:8px;"></div>
         </div>
       </details>
@@ -174,17 +201,14 @@
           </div>
           <div class="file-list" id="hm-exclusion-list"><div class="file-name">Исключений нет</div></div>
 
-          <label style="margin-top:6px;">Шаг сетки (мм, в координатах чертежа)</label>
-          <div class="row">
-            <input type="number" id="hm-step-x" step="any" value="5" style="width:70px;">
-            <span>×</span>
-            <input type="number" id="hm-step-y" step="any" value="5" style="width:70px;" disabled>
-            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="hm-lock-xy" checked> одинаковый</label>
-          </div>
-          <label>Отступ от края/выреза (мм)</label>
+          <label style="margin-top:6px;">Шаг вдоль реза (мм, в координатах чертежа)</label>
+          <input type="number" id="hm-step-x" step="any" value="5">
+          <div class="hint">Точки ставятся прямо на реальной траектории фрезы (G1/G2/G3, без холостых переездов и сверловки) с шагом ±15% — не на приближённой сетке, поэтому вогнутые вырезы (напр. буква «C»), спирали и разрозненные острова обрабатываются сами по себе, без контура/полостей.</div>
+          <label>Отступ для исключений (мм)</label>
           <input type="number" id="hm-margin" step="any" value="1.5">
+          <div class="hint">Клиренс вокруг фигур из списка исключений ниже (например, компонент/via, которые отмечены вручную) — точки в этой зоне пропускаются, даже если там проходит рез.</div>
           <div class="row" style="margin-top:6px;">
-            <button type="button" id="btn-hm-build-grid" style="width:100%;">Построить сетку</button>
+            <button type="button" id="btn-hm-build-grid" style="width:100%;">Построить точки сканирования</button>
           </div>
           <div class="hint" id="hm-grid-info"></div>
 
@@ -192,12 +216,21 @@
           <div class="row">
             <label style="flex:1;margin:0;">Первый спуск, мм<input type="number" id="hm-first-descent" step="any" value="3"></label>
             <label style="flex:1;margin:0;">Подскок, мм<input type="number" id="hm-hop-height" step="any" value="0.3"></label>
+            <label style="flex:1;margin:0;">Переезд, мм<input type="number" id="hm-travel-height" step="any" value="1"></label>
           </div>
+          <div class="hint">«Переезд» — безопасная высота подъёма при пересечении больших исключённых зон (вырезов) в сетке, вместо обычного подскока.</div>
           <label>Подача щупа, мм/мин</label>
           <input type="number" id="hm-probe-feed" step="any" value="60">
           <label class="checkbox-row"><input type="checkbox" id="hm-double-touch"> проверочное перекасание</label>
+          <label class="checkbox-row"><input type="checkbox" id="hm-ignore-misses"> игнорировать промахи щупа</label>
+          <div class="hint">Если щуп не коснулся (авария/alarm — например попал в отверстие) — станок разблокируется ($X), поднимается на безопасную высоту и едет к следующей точке; для непопавшей точки высота берётся от предыдущей измеренной. Без этого — любой промах останавливает весь скан.</div>
+          <label class="checkbox-row"><input type="checkbox" id="hm-zero-z"> обнулить Z (G92 Z0) в первой точке скана</label>
+          <div class="hint">Первая точка станет новым Z=0 станка — реальной поверхностью платы. Без этого Z=0 остаётся там, где было выставлено до скана (например, вручную/на глаз), и вся УП (в т.ч. без учёта карты высот) может фрезеровать выше или ниже реальной поверхности на разницу между ними — карта высот компенсирует только относительный рельеф, а не эту абсолютную ошибку.</div>
+          <label class="checkbox-row"><input type="checkbox" id="hm-auto-move-first"> ехать к первой точке автоматически (без джога)</label>
+          <div class="hint">Станок сам поднимется на безопасную высоту («Переезд») и подъедет к первой точке — джогать вручную не нужно. Без этого — ручной джог перед стартом (полезно как последняя проверка, что координаты/высота выглядят разумно, прежде чем станок начнёт двигаться).</div>
 
           <div class="hint" id="hm-first-point-info">Перед стартом подведите щуп джогом точно над первой точкой сетки на небольшой безопасной высоте.</div>
+          <div class="hint" id="hm-scan-block-reason" style="color:var(--danger);"></div>
 
           <div class="row" style="margin-top:6px;">
             <button type="button" id="btn-hm-scan" class="primary" style="width:100%;" disabled>Начать скан</button>
@@ -205,11 +238,14 @@
           </div>
           <div class="hint" id="hm-progress"></div>
 
-          <label class="checkbox-row" style="margin-top:6px;"><input type="checkbox" id="hm-apply-export"> применять карту высот при экспорте УП</label>
+          <label class="checkbox-row" id="hm-apply-export-row" style="margin-top:6px;"><input type="checkbox" id="hm-apply-export"> применять карту высот при экспорте УП (слой 2)</label>
+          <div class="row">
+            <button type="button" id="btn-hm-export-layer1" disabled style="width:100%;">Скачать УП слоя 1 (с картой высот)</button>
+          </div>
           <div class="row">
             <button type="button" id="btn-hm-download-map" disabled style="width:100%;">Скачать .map (для просмотра в ioSender)</button>
           </div>
-          <div class="hint">Карта применяется напрямую при экспорте УП (.nc/.gcode) слоя 2 — компенсация Z считается в браузере. «.map» — необязательный файл только для просмотра в ioSender, не для применения там (см. README).</div>
+          <div class="hint">Карта высот применяется напрямую при экспорте УП — для слоя 2 через «Скачать преобразованный...» вверху (там же считается и преобразование координат), для слоя 1 — кнопкой выше (без преобразования, т.к. на слое 1 обычно нечего переворачивать). Компенсация Z считается в браузере. «.map» — необязательный файл только для просмотра в ioSender, не для применения там (см. README).</div>
         </div>
       </details>
 
@@ -243,6 +279,10 @@
   </div>
 </div>
 
+<div id="hm-context-menu" class="context-menu" style="display:none;">
+  <button type="button" id="hm-context-remeasure">Перемерять выбранные (<span id="hm-context-count">0</span>)</button>
+</div>
+
 <script src="geometry.js"></script>
 <script src="dxf-parser.js"></script>
 <script src="dxf-writer.js"></script>
@@ -251,6 +291,7 @@
 <script src="gcode-writer.js"></script>
 <script src="render.js"></script>
 <script src="serial.js"></script>
+<script src="delaunator.min.js"></script>
 <script src="heightmap.js"></script>
 <script src="app.js"></script>
 </body>

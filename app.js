@@ -5,7 +5,7 @@
 
   const state = {
     layers: {
-      1: { entities: [], fileName: null, fileExt: null, kind: 'vector', program: null, groupEl: null, visible: true, opacity: 1 },
+      1: { entities: [], fileName: null, fileExt: null, kind: 'vector', program: null, groupEl: null, visible: true, opacity: 1, transform: null },
       // Layer 2 holds a batch of files (items) - one shared transform is
       // applied to all of them. `entities` is the merged, render-ready list
       // (each entity's id made unique and tagged with `_item` so export can
@@ -23,12 +23,13 @@
       sourceLayer: 1,
       outlineShape: null,
       exclusions: [],
-      gridParams: { stepX: 5, stepY: 5, lockXY: true, margin: 1.5 },
-      plan: null,
+      step: null, // arc-length spacing the current `order` was sampled at
       order: [],
       liveSamples: [],
       samples: [],
       scanning: false,
+      selected: new Set(), // indices into `order`, click-selected for re-measure
+      currentPoint: null, // nominal {x,y} of the point currently being probed
     },
   };
 
@@ -53,6 +54,7 @@
     wireDragDrop();
     wireMachineUI();
     wireHeightmapUI();
+    wireHeightmapContextMenu();
     updateEmptyHint();
     renderRefTable();
     updateTransformBadge();
@@ -102,6 +104,7 @@
         st.program = parsed.program;
         $('file1-name').textContent = file.name + (parsed.kind === 'gcode' ? ' (УП)' : '') + (parsed.entities.length ? '' : ' (объекты не найдены)');
         $('count1').textContent = parsed.entities.length + ' объектов';
+        $('btn-hm-export-layer1').disabled = st.kind !== 'gcode' || !st.program;
 
         renderLayer(1);
         clearSelection();
@@ -225,24 +228,23 @@
   function renderLayer(layerNum) {
     const st = state.layers[layerNum];
     st.groupEl.innerHTML = '';
-    for (const e of st.entities) st.groupEl.appendChild(TC.render.buildEntityGroup(e));
+    const opts = { zoom: viewport ? viewport.zoom : null };
+    for (const e of st.entities) st.groupEl.appendChild(TC.render.buildEntityGroup(e, opts));
     applyLayerVisualState(layerNum);
   }
 
-  // Both layers preview the same computed transform. The board itself sits on
-  // the table rotated/offset (that's what the ref points measured) - showing
-  // layer 1 "as drawn" while only layer 2 flies off to match is what actually
-  // looked wrong, since in reality layer 1's own features are sitting at that
-  // same rotated/offset location too. Moving both together keeps their
-  // relative overlay identical to the untransformed view (as expected - a
-  // rigid transform of the whole scene) while placing the whole pair in real
-  // machine coordinates instead of leaving layer 1 pinned to file coordinates.
+  // Both layers preview the computed transform - the board itself sits on the
+  // table rotated/offset (that's what the ref points measured), so leaving
+  // layer 1 pinned to raw file coordinates while layer 2 flies off to match is
+  // what looked wrong. They can differ by the mirror though: layer 1 is the top
+  // side, milled first and now clamped face down, so it really is mirrored in
+  // machine coordinates; layer 2 faces up under the spindle and must not be.
+  // See layer2Transform() - each layer keeps its own matrix.
   function applyLayerVisualState(layerNum) {
     const st = state.layers[layerNum];
     st.groupEl.style.display = st.visible ? '' : 'none';
     st.groupEl.style.opacity = String(st.opacity);
-    const t = state.layers[2].transform;
-    st.groupEl.setAttribute('transform', t ? affineToSvgTransform(t) : '');
+    st.groupEl.setAttribute('transform', st.transform ? affineToSvgTransform(st.transform) : '');
   }
 
   function affineToSvgTransform(t) {
@@ -290,12 +292,31 @@
 
     stage.addEventListener('click', e => {
       if (dragged) { dragged = false; return; }
+      const hmPoint = e.target.closest('.tc-heightmap-point');
+      if (hmPoint) {
+        if (state.heightmap.scanning) return;
+        toggleHeightmapPointSelection(parseInt(hmPoint.dataset.orderIdx, 10));
+        return;
+      }
       const target = e.target.closest('.tc-entity');
       if (!target) { clearSelection(); return; }
       const layerGroup = target.closest('.tc-layer');
       const fileLayer = parseInt(layerGroup.dataset.fileLayer, 10);
       const entityId = parseInt(target.dataset.entityId, 10);
       selectEntity(fileLayer, entityId);
+    });
+
+    stage.addEventListener('contextmenu', e => {
+      const hmPoint = e.target.closest('.tc-heightmap-point');
+      if (!hmPoint || state.heightmap.scanning) { hideHeightmapContextMenu(); return; }
+      e.preventDefault();
+      const idx = parseInt(hmPoint.dataset.orderIdx, 10);
+      if (!state.heightmap.selected.has(idx)) {
+        state.heightmap.selected.clear();
+        state.heightmap.selected.add(idx);
+        renderHeightmapOverlay();
+      }
+      showHeightmapContextMenu(e.clientX, e.clientY);
     });
 
     $('btn-zoom-fit').addEventListener('click', zoomToFitAll);
@@ -321,6 +342,18 @@
 
   function updateZoomStatus() {
     $('status-zoom').textContent = 'Масштаб: ' + viewport.zoom.toFixed(3) + 'x';
+    // Heightmap dot markers are sized in world units from the current zoom
+    // (see createHeightmapPoint) so they read as a fixed pixel size on
+    // screen - re-render them whenever zoom changes so that holds live
+    // during interactive zoom, not just right after building the grid.
+    if (state.heightmap.order.length) renderHeightmapOverlay();
+    // Z-movement point markers (drill/vertical-move entities) use the same
+    // fixed-screen-size logic (see buildEntityGroup's 'point' case) - update
+    // their radius in place rather than a full renderLayer(), which would
+    // rebuild every entity (lines, arcs, ...) on every wheel-zoom tick and
+    // is needlessly expensive for a file with thousands of them.
+    const r = 3 / viewport.zoom;
+    document.querySelectorAll('.tc-type-point circle').forEach(c => c.setAttribute('r', r));
   }
 
   // ---------------- selection ----------------
@@ -377,6 +410,75 @@
       addRefPoint({ nomX: state.selected.center.x, nomY: state.selected.center.y });
     });
     $('btn-add-manual').addEventListener('click', () => addRefPoint({}));
+    $('btn-export-ref').addEventListener('click', exportRefTable);
+    $('btn-import-ref').addEventListener('click', () => $('ref-csv-input').click());
+    $('ref-csv-input').addEventListener('change', e => {
+      const file = e.target.files[0];
+      if (file) importRefTable(file);
+      e.target.value = '';
+    });
+  }
+
+  // Parses the same ';'-separated format exportRefTable writes (also accepts
+  // ','). Rows are matched by column count, not by header text, so a header
+  // row is skipped simply because its cells fail to parse as numbers - no
+  // special-casing needed. A leading '#' index column is optional and ignored.
+  function parseRefCsv(text) {
+    const lines = text.replace(/^﻿/, '').split(/\r?\n/).filter(l => l.trim() !== '');
+    const rows = [];
+    for (const line of lines) {
+      const sep = line.includes(';') ? ';' : ',';
+      const parts = line.split(sep).map(s => s.trim());
+      if (parts.length < 4) continue;
+      const cells = parts.length >= 5 ? parts.slice(parts.length - 4) : parts.slice(0, 4);
+      const nums = cells.map(c => (c === '' ? null : parseFloat(c)));
+      if (nums.some(n => n != null && Number.isNaN(n))) continue; // header or junk row
+      if (nums.every(n => n == null)) continue;
+      rows.push({ nomX: nums[0], nomY: nums[1], measX: nums[2], measY: nums[3] });
+    }
+    return rows;
+  }
+
+  function importRefTable(file) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rows = parseRefCsv(String(reader.result));
+      if (!rows.length) { alert('Не удалось найти точки в файле — проверьте формат (см. подсказку под таблицей).'); return; }
+      const hasData = state.refPoints.some(p => p.nomX != null || p.nomY != null || p.measX != null || p.measY != null);
+      if (hasData && !confirm(`Заменить текущую таблицу (${state.refPoints.length} точек) на ${rows.length} точек из файла?`)) return;
+      state.refPoints = rows.map(r => ({ id: state.nextRefId++, ...r }));
+      state.selectedRefId = null;
+      renderRefTable();
+      renderNominalMarkers();
+      updateOffsetButtonState();
+    };
+    reader.onerror = () => alert('Не удалось прочитать файл.');
+    reader.readAsText(file);
+  }
+
+  // Semicolon-separated with dot decimals: opens straight into Excel with a
+  // Russian locale (which reads ';' as the field separator) while staying
+  // machine-readable. Empty cells stay empty rather than becoming 0, so a
+  // half-filled table survives the round trip.
+  function exportRefTable() {
+    const num = v => (v == null ? '' : String(v));
+    const rows = [['#', 'Ном. X', 'Ном. Y', 'Факт X', 'Факт Y'].join(';')];
+    state.refPoints.forEach((rp, i) => {
+      rows.push([i + 1, num(rp.nomX), num(rp.nomY), num(rp.measX), num(rp.measY)].join(';'));
+    });
+    // BOM so Excel detects UTF-8 and the Cyrillic header is not mojibake.
+    downloadText('﻿' + rows.join('\r\n') + '\r\n', 'ref-points.csv', 'text/csv');
+  }
+
+  function downloadText(text, filename, mime) {
+    const url = URL.createObjectURL(new Blob([text], { type: mime || 'text/plain' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function addRefPoint(partial) {
@@ -437,6 +539,7 @@
     hint.innerHTML = n < 3
       ? `<span style="color:var(--danger)">Добавлено ${n} из минимум 3 точек.</span>`
       : `Точек: ${n}. Готово к расчёту.`;
+    $('btn-export-ref').disabled = n === 0;
   }
 
   function renderNominalMarkers() {
@@ -463,6 +566,28 @@
     $('btn-compute').addEventListener('click', computeTransform);
     $('btn-reset-transform').addEventListener('click', resetTransform);
     $('btn-offset-only').addEventListener('click', computeOffsetOnly);
+    const reapply = () => { if (state.transformResult) applyFit(state.transformResult); };
+    $('no-flip-layer2').addEventListener('change', () => { updateFlipAxisState(); reapply(); });
+    $('flip-axis-mode').addEventListener('change', () => { updateFlipAxisState(); reapply(); });
+    $('flip-axis-value').addEventListener('input', reapply);
+    updateFlipAxisState();
+  }
+
+  function updateFlipAxisState() {
+    const on = $('no-flip-layer2').checked;
+    const mode = $('flip-axis-mode').value;
+    $('flip-axis-mode').disabled = !on;
+    $('flip-axis-value').disabled = !on || mode === 'auto';
+  }
+
+  // The flip axis to un-mirror layer 2 about, or null to let removeReflection
+  // estimate it from the fit. An axis that is off by d shifts layer 2 by 2*d
+  // across the whole board, so an exact number from CAM beats the estimate.
+  function flipAxisOverride() {
+    const mode = $('flip-axis-mode').value;
+    if (mode === 'auto') return null;
+    const v = parseFloat($('flip-axis-value').value);
+    return Number.isFinite(v) ? { dir: mode, value: v } : null;
   }
 
   function computeTransform() {
@@ -481,6 +606,13 @@
       resultEl.innerHTML = `<div class="hint error">${err.message}</div>`;
       return;
     }
+    // Centroid of the nominal points - the seed un-mirroring locates the flip
+    // axis from (see TC.geo.removeReflection); the centroid is the point least
+    // sensitive to the fit's residual rotation.
+    fit.pivot = {
+      x: pts.reduce((s, p) => s + p.nx, 0) / pts.length,
+      y: pts.reduce((s, p) => s + p.ny, 0) / pts.length,
+    };
     applyFit(fit);
   }
 
@@ -496,15 +628,28 @@
     const t = { a: 1, b: 0, c: 0, d: 1, tx: rp.measX - rp.nomX, ty: rp.measY - rp.nomY };
     const fit = {
       t, mode: 'offset',
+      pivot: { x: rp.nomX, y: rp.nomY },
       residuals: [{ index: 0, dx: 0, dy: 0, dist: 0 }],
       rms: 0,
     };
     applyFit(fit);
   }
 
+  // The matrix actually applied to layer 2 (preview and export). Layer 2 is the
+  // side facing up under the spindle after the flip, and its file is already
+  // drawn for that orientation - so with "не переворачивать слой 2" ticked the
+  // mirror the ref points picked up is stripped and only the rotation / stretch
+  // / offset part is applied. Layer 1 (now clamped face down) keeps the raw fit.
+  function layer2Transform(fit) {
+    if (!fit) return null;
+    if (!$('no-flip-layer2').checked) return fit.t;
+    return TC.geo.removeReflection(fit.t, fit.pivot, flipAxisOverride());
+  }
+
   function applyFit(fit) {
     state.transformResult = fit;
-    state.layers[2].transform = fit.t;
+    state.layers[1].transform = fit.t;
+    state.layers[2].transform = layer2Transform(fit);
     applyLayerVisualState(1);
     applyLayerVisualState(2);
     renderTransformResult(fit);
@@ -534,6 +679,31 @@
     if (dec.isReflection) html += `<span style="color:var(--accent2)">Обнаружено зеркальное отражение — это ожидаемо при перевороте платы; если оно не задумано, проверьте порядок/сторону точек.</span><br>`;
     html += `СКО невязки (качество совпадения): ${fit.rms.toFixed(5)}`;
     html += `</div>`;
+    const t2 = layer2Transform(fit);
+    if (t2 !== fit.t && (t2.a !== fit.t.a || t2.b !== fit.t.b || t2.c !== fit.t.c || t2.d !== fit.t.d)) {
+      const dec2 = TC.geo.decompose(t2);
+      html += `<div class="hint" style="margin-top:8px;">Отражение убрано из преобразования слоя 2 — к нему применяются только поворот ` +
+        `${dec2.rotationDeg.toFixed(3)}°, масштаб ${dec2.scaleMajor.toFixed(5)}/${dec2.scaleMinor.toFixed(5)} и смещение. ` +
+        `Матрица выше (с отражением) остаётся у слоя 1, который после переворота лежит лицом вниз.`;
+      const est = TC.geo.reflectionAxis(fit.t, fit.pivot);
+      const used = flipAxisOverride();
+      if (est) {
+        html += `<br>Ось переворота, оценённая по реперам: <b>${est.dir.toUpperCase()} = ${est.value.toFixed(4)}</b>`;
+        if (used) {
+          html += `; задана вручную: <b>${used.dir.toUpperCase()} = ${used.value.toFixed(4)}</b>`;
+          if (used.dir === est.dir) {
+            const shift = 2 * Math.abs(used.value - est.value);
+            html += ` — расхождение с оценкой ${(used.value - est.value).toFixed(4)}, это ${shift.toFixed(4)} мм сдвига слоя 2.`;
+          } else {
+            html += ` — направление оси не совпадает с оценённым, проверьте, вокруг какой оси переворачивается плата.`;
+          }
+        } else {
+          html += ` (используется). Если слои 1 и 2 разъезжаются на одинаковую величину по всей плате — задайте ось числом.`;
+        }
+      }
+      html += `</div>`;
+      html += `<div class="matrix-display">x' = ${t2.a.toFixed(6)}·x + ${t2.b.toFixed(6)}·y + ${t2.tx.toFixed(4)}\ny' = ${t2.c.toFixed(6)}·x + ${t2.d.toFixed(6)}·y + ${t2.ty.toFixed(4)}</div>`;
+    }
     html += `<table style="margin-top:6px;"><thead><tr><th>#</th><th>Δx</th><th>Δy</th><th>Δ</th></tr></thead><tbody>`;
     fit.residuals.forEach(r => {
       html += `<tr><td>${r.index + 1}</td><td>${r.dx.toFixed(4)}</td><td>${r.dy.toFixed(4)}</td><td>${r.dist.toFixed(4)}</td></tr>`;
@@ -544,6 +714,7 @@
 
   function resetTransform() {
     state.transformResult = null;
+    state.layers[1].transform = null;
     state.layers[2].transform = null;
     applyLayerVisualState(1);
     applyLayerVisualState(2);
@@ -576,7 +747,9 @@
         'применённым преобразованием. Браузер может спросить разрешения на скачивание нескольких файлов подряд.';
     } else if (n === 1 && st.items[0].kind === 'gcode') {
       btn.textContent = 'Скачать преобразованную УП (слой 2)';
-      hint.textContent = 'Экспортируется исходный G-code слоя 2 с применённым преобразованием к координатам X/Y всех перемещений, дуг (G2/G3) и циклов сверления — остальные команды (F, S, M, Z, комментарии) не изменяются.';
+      const hmOn = state.heightmap.sourceLayer === 2 && $('hm-apply-export').checked && state.heightmap.samples.length > 0;
+      hint.textContent = 'Экспортируется исходный G-code слоя 2 с применённым преобразованием к координатам X/Y всех перемещений, дуг (G2/G3) и циклов сверления — остальные команды (F, S, M, Z, комментарии) не изменяются. ' +
+        (hmOn ? 'Карта высот СЕЙЧАС ПРИМЕНЯЕТСЯ к Z.' : 'Карта высот НЕ применяется (источник карты — не слой 2, чекбокс выключен, или скана ещё не было).');
     } else {
       btn.textContent = 'Скачать преобразованный DXF (слой 2)';
       hint.textContent = 'Экспортируются геометрические объекты слоя 2 с применённым преобразованием (или в исходном виде, если преобразование ещё не рассчитано).';
@@ -598,7 +771,7 @@
   function downloadLayer2Item(item, t) {
     const baseName = (item.fileName || 'layer2').replace(/\.[^.]+$/, '');
     if (item.kind === 'gcode') {
-      const hm = getHeightmapForExport();
+      const hm = getHeightmapForExport(2);
       const text = TC.gcodeWriter.generate(item.program, t, hm);
       TC.gcodeWriter.download(text, baseName + '_transformed.' + (item.fileExt || 'nc'));
     } else {
@@ -749,23 +922,26 @@
   }
 
   function resetHeightmapPlan() {
-    state.heightmap.plan = null;
+    state.heightmap.step = null;
     state.heightmap.order = [];
     state.heightmap.liveSamples = [];
     state.heightmap.samples = [];
-    $('btn-hm-scan').disabled = true;
+    state.heightmap.selected.clear();
     $('btn-hm-download-map').disabled = true;
     $('hm-grid-info').textContent = '';
     $('hm-first-point-info').textContent = 'Перед стартом подведите щуп джогом точно над первой точкой сетки на небольшой безопасной высоте.';
     $('hm-progress').textContent = '';
     renderHeightmapOverlay();
+    updateScanButtons();
   }
 
   function updateOutlineInfo() {
     const el = $('hm-outline-info');
     const s = state.heightmap.outlineShape;
     el.textContent = s
-      ? `Контур: ${s.kind === 'circle' ? 'окружность' : 'полилиния'} (id ${s.entityId}), площадь ${s.area.toFixed(2)}`
+      ? s.synthetic
+        ? `Контур: обтягивающий (авто, замкнутых фигур не найдено), площадь ${s.area.toFixed(2)}`
+        : `Контур: ${s.kind === 'circle' ? 'окружность' : 'полилиния'} (id ${s.entityId}), площадь ${s.area.toFixed(2)}`
       : 'Контур не определён.';
   }
 
@@ -788,6 +964,48 @@
     });
   }
 
+  function updateFirstPointInfo() {
+    const st = state.heightmap;
+    if (!st.order.length) { $('hm-first-point-info').textContent = 'Нет ни одной точки для сканирования.'; return; }
+    const t = getSourceTransform();
+    const first = t ? TC.geo.transformPoint(t, st.order[0].x, st.order[0].y) : { x: st.order[0].x, y: st.order[0].y };
+    $('hm-first-point-info').textContent = $('hm-auto-move-first').checked
+      ? `Первая точка (реальные координаты станка): X${first.x.toFixed(3)} Y${first.y.toFixed(3)} — станок подъедет сюда автоматически перед стартом.`
+      : `Первая точка (реальные координаты станка): X${first.x.toFixed(3)} Y${first.y.toFixed(3)} — подведите щуп джогом сюда перед стартом.`;
+  }
+
+  // ---------------- heightmap point selection / re-measure ----------------
+  function toggleHeightmapPointSelection(idx) {
+    const sel = state.heightmap.selected;
+    if (sel.has(idx)) sel.delete(idx); else sel.add(idx);
+    renderHeightmapOverlay();
+  }
+
+  function showHeightmapContextMenu(clientX, clientY) {
+    const n = state.heightmap.selected.size;
+    if (!n) { hideHeightmapContextMenu(); return; }
+    const menu = $('hm-context-menu');
+    $('hm-context-count').textContent = n;
+    menu.style.left = clientX + 'px';
+    menu.style.top = clientY + 'px';
+    menu.style.display = 'block';
+  }
+
+  function hideHeightmapContextMenu() {
+    $('hm-context-menu').style.display = 'none';
+  }
+
+  function wireHeightmapContextMenu() {
+    $('hm-context-remeasure').addEventListener('click', () => {
+      hideHeightmapContextMenu();
+      remeasureSelectedPoints();
+    });
+    document.addEventListener('click', e => {
+      if (!e.target.closest('#hm-context-menu')) hideHeightmapContextMenu();
+    });
+    window.addEventListener('blur', hideHeightmapContextMenu);
+  }
+
   function renderHeightmapOverlay() {
     const group = $('heightmap-group');
     group.innerHTML = '';
@@ -797,50 +1015,93 @@
     if (st.outlineShape) group.appendChild(TC.render.createShapeHighlight(transformShapeForDisplay(st.outlineShape, t), 'outline'));
     st.exclusions.forEach(h => group.appendChild(TC.render.createShapeHighlight(transformShapeForDisplay(h, t), 'hole')));
 
-    if (!st.plan) return;
+    if (!st.order.length) return;
     const liveSamples = st.liveSamples;
     let zmin = Infinity, zmax = -Infinity;
-    liveSamples.forEach(s => { zmin = Math.min(zmin, s.rawZ); zmax = Math.max(zmax, s.rawZ); });
+    liveSamples.forEach(s => { zmin = Math.min(zmin, s.z); zmax = Math.max(zmax, s.z); });
     const findSample = (x, y) => liveSamples.find(s => Math.abs(s.nomX - x) < 1e-6 && Math.abs(s.nomY - y) < 1e-6);
+    const realPts = st.order.map(pt => t ? TC.geo.transformPoint(t, pt.x, pt.y) : { x: pt.x, y: pt.y });
 
-    for (const col of st.plan.grid) {
-      for (const pt of col) {
-        const real = t ? TC.geo.transformPoint(t, pt.x, pt.y) : { x: pt.x, y: pt.y };
-        if (!pt.included) { group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'excluded')); continue; }
-        const s = findSample(pt.x, pt.y);
-        if (s) {
-          const norm = zmax > zmin ? (s.rawZ - zmin) / (zmax - zmin) : 0.5;
-          group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'measured', norm));
-        } else {
-          group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'pending'));
-        }
+    // Purely cosmetic - the mesh topology only depends on XY, so this is the
+    // same triangulation the interpolator will build once real Z values
+    // exist (see makeTriInterpolator). Drawn first so the point markers sit
+    // on top of it.
+    const edges = TC.heightmap.triangulateEdges(realPts);
+    if (edges.length) group.appendChild(TC.render.createTriangulationMesh(edges));
+
+    // Every point in `order` sits directly on real cut geometry (see
+    // sampleAlongPath) - there's no "excluded" status to show here, unlike
+    // the old grid+outline approach.
+    st.order.forEach((pt, i) => {
+      const real = realPts[i];
+      const s = findSample(pt.x, pt.y);
+      const opts = { orderIdx: i, selected: st.selected.has(i) };
+      if (s) {
+        const norm = zmax > zmin ? (s.z - zmin) / (zmax - zmin) : 0.5;
+        group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'measured', norm, viewport.zoom, opts));
+      } else {
+        group.appendChild(TC.render.createHeightmapPoint(real.x, real.y, 'pending', null, viewport.zoom, opts));
       }
+    });
+
+    // The point currently being probed (set via runScan's onStart callback)
+    // gets a green ring - same color as the board outline highlight.
+    if (st.currentPoint) {
+      const cur = t ? TC.geo.transformPoint(t, st.currentPoint.x, st.currentPoint.y) : st.currentPoint;
+      group.appendChild(TC.render.createHeightmapCurrentRing(cur.x, cur.y, viewport.zoom));
     }
   }
 
   function updateScanButtons() {
     const st = state.heightmap;
-    const ready = TC.serial.connected && st.order.length > 0 && !st.scanning &&
-      (st.sourceLayer !== 2 || !!state.layers[2].transform);
+    const needsTransform2 = st.sourceLayer === 2 && !state.layers[2].transform;
+    const ready = TC.serial.connected && st.order.length > 0 && !st.scanning && !needsTransform2;
     $('btn-hm-scan').disabled = !ready;
     $('btn-hm-abort').disabled = !st.scanning;
+
+    let reason = '';
+    if (!st.scanning) {
+      if (!TC.serial.connected) reason = 'Кнопка неактивна: сначала подключитесь к станку.';
+      else if (!st.order.length) reason = 'Кнопка неактивна: сначала постройте точки сканирования.';
+      else if (needsTransform2) reason = 'Кнопка неактивна: сначала рассчитайте преобразование слоя 2 («Рассчитать преобразование»).';
+    }
+    $('hm-scan-block-reason').textContent = reason;
   }
 
   function readScanParams() {
+    const step = state.heightmap.step || 5;
     return {
       firstDescent: parseFloat($('hm-first-descent').value) || 3,
       hopHeight: parseFloat($('hm-hop-height').value) || 0.3,
+      travelHeight: parseFloat($('hm-travel-height').value) || 1,
       probeFeed: parseFloat($('hm-probe-feed').value) || 60,
       doubleTouch: $('hm-double-touch').checked,
+      zeroZAtFirst: $('hm-zero-z').checked,
+      autoMoveToFirst: $('hm-auto-move-first').checked,
+      ignoreMisses: $('hm-ignore-misses').checked,
+      // A path-sampled/nearest-neighbour move between adjacent points is
+      // normally ~step (grid case) or ~step*(1+tolerance) (path case) - flag
+      // anything past ~2.5x that as a big jump. See isBigJump in heightmap.js.
+      bigJumpDist: step * 2.5,
     };
   }
 
-  function getHeightmapForExport() {
+  // `forLayer`: which layer is actually being exported (1 or 2). Samples are
+  // only meaningful in the coordinate space of whichever layer was scanned
+  // (state.heightmap.sourceLayer) - applying layer-1-sourced samples to a
+  // layer-2 export (or vice versa) would query the interpolator with XY from
+  // a different coordinate space than it was built from, silently producing
+  // nonsense compensation. Layer 1 has no separate toggle (see
+  // hm-apply-export-row's visibility in wireHeightmapUI) - if that's the
+  // scanned layer, its dedicated export button is the only reason to have
+  // scanned it, so compensation is just always on there.
+  function getHeightmapForExport(forLayer) {
     const st = state.heightmap;
-    if (!$('hm-apply-export').checked || !st.samples.length) return null;
+    if (st.sourceLayer !== forLayer || !st.samples.length) return null;
+    if (st.sourceLayer === 2 && !$('hm-apply-export').checked) return null;
     return {
       interpolate: TC.heightmap.makeInterpolator(st.samples),
-      maxSegmentLength: st.plan ? Math.min(st.plan.actualStepX, st.plan.actualStepY) : 5,
+      maxSegmentLength: st.step || 5,
     };
   }
 
@@ -854,29 +1115,127 @@
     st.scanning = true;
     st.liveSamples = [];
     st.samples = [];
+    st.selected.clear();
     updateScanButtons();
     const params = readScanParams();
     try {
+      let missCount = 0;
       const samples = await TC.heightmap.runScan(TC.serial, st.order, transform, params, {
+        onStart(idx, total, pt) {
+          st.currentPoint = pt;
+          renderHeightmapOverlay();
+        },
         onProgress(done, total, sample) {
-          $('hm-progress').textContent = `Точка ${done}/${total}`;
+          $('hm-progress').textContent = `Точка ${done}/${total}` + (missCount ? ` (промахов: ${missCount})` : '');
           st.liveSamples.push(sample);
+          renderHeightmapOverlay();
+        },
+        onMiss(idx, total, sample) {
+          missCount++;
+          $('hm-progress').textContent = `Точка ${idx + 1}/${total}: промах щупа, пропускаю (промахов: ${missCount})`;
+          if (sample.x != null) st.liveSamples.push(sample);
           renderHeightmapOverlay();
         },
       });
       st.samples = samples;
-      $('hm-progress').textContent = `Готово: измерено ${samples.length} точек`;
+      $('hm-progress').textContent = `Готово: измерено ${samples.length} точек` + (missCount ? `, промахов: ${missCount} (высота приравнена к соседней)` : '');
       $('btn-hm-download-map').disabled = false;
     } catch (err) {
       $('hm-progress').textContent = 'Остановлено: ' + err.message;
     } finally {
       st.scanning = false;
+      st.currentPoint = null;
       updateScanButtons();
+      renderHeightmapOverlay();
+      updateExportLabel();
     }
+  }
+
+  // Re-probes only the given already-scanned points (selected via click in
+  // the viewport - see toggleHeightmapPointSelection) instead of the whole
+  // board. Re-baselines the fresh readings against the *existing* sample at
+  // the first re-measured point: runScan's z0 is always relative to
+  // whichever point happens to be first in whatever list it's given, so a
+  // partial re-scan produces deltas relative to *this* subset's first touch,
+  // not the original full scan's z0 - shifting by the old sample's already-
+  // correct relative Z re-anchors the new readings into the same frame as
+  // every untouched sample, instead of introducing a step discontinuity
+  // right at the re-measured points.
+  async function remeasureSelectedPoints() {
+    const st = state.heightmap;
+    const indices = Array.from(st.selected).sort((a, b) => a - b);
+    if (!indices.length || st.scanning) return;
+    if (!TC.serial.connected) { alert('Сначала подключитесь к станку.'); return; }
+    const transform = getSourceTransform();
+    if (st.sourceLayer === 2 && !transform) { alert('Сначала рассчитайте преобразование слоя 2.'); return; }
+
+    const subset = TC.heightmap.nearestNeighborOrderFromPoints(indices.map(i => st.order[i]));
+    const key = (x, y) => x.toFixed(6) + ',' + y.toFixed(6);
+    const oldSample0 = st.samples.find(s => key(s.nomX, s.nomY) === key(subset[0].x, subset[0].y));
+    if (!oldSample0) { alert('Нет исходного замера для первой из выбранных точек - сначала выполните полный скан.'); return; }
+
+    const first = transform ? TC.geo.transformPoint(transform, subset[0].x, subset[0].y) : { x: subset[0].x, y: subset[0].y };
+    // Unlike a fresh scan, the transform and approximate board height are
+    // already known-good (this board was already scanned once), so this
+    // moves to point 0 automatically instead of requiring a manual jog - see
+    // params.autoMoveToFirst / runScan's header comment for the safe-height
+    // clearance that makes that OK to do unattended.
+    if (!confirm(`Перемерить ${subset.length} точек?\n\nСтанок автоматически подъедет к первой из них (реальные координаты станка: X${first.x.toFixed(3)} Y${first.y.toFixed(3)}) и начнёт перемер. Продолжить?`)) return;
+
+    st.scanning = true;
+    updateScanButtons();
+    $('hm-progress').textContent = 'Перемер точек...';
+    // Never re-zero Z during a re-measure, regardless of the scan-params
+    // checkbox - it must stay anchored to the original scan's z0 (that's
+    // exactly what the rebase below relies on).
+    const params = { ...readScanParams(), autoMoveToFirst: true, zeroZAtFirst: false };
+    try {
+      let missCount = 0;
+      const newSamples = await TC.heightmap.runScan(TC.serial, subset, transform, params, {
+        onStart(idx, total, pt) {
+          st.currentPoint = pt;
+          renderHeightmapOverlay();
+        },
+        onProgress(done, total) {
+          $('hm-progress').textContent = `Перемер: точка ${done}/${total}` + (missCount ? ` (промахов: ${missCount})` : '');
+        },
+        onMiss(idx, total) {
+          missCount++;
+          $('hm-progress').textContent = `Перемер: точка ${idx + 1}/${total}: промах щупа, пропускаю (промахов: ${missCount})`;
+        },
+      });
+      const rebase = oldSample0.z - newSamples[0].z;
+      const adjusted = newSamples.map(s => ({ ...s, z: s.z + rebase }));
+      const byKey = new Map(adjusted.map(s => [key(s.nomX, s.nomY), s]));
+      st.samples = st.samples.filter(s => !byKey.has(key(s.nomX, s.nomY))).concat(adjusted);
+      st.liveSamples = st.liveSamples.filter(s => !byKey.has(key(s.nomX, s.nomY))).concat(adjusted);
+      st.selected.clear();
+      $('hm-progress').textContent = `Перемер завершён: обновлено ${adjusted.length} точек.`;
+    } catch (err) {
+      $('hm-progress').textContent = 'Перемер остановлен: ' + err.message;
+    } finally {
+      st.scanning = false;
+      st.currentPoint = null;
+      updateScanButtons();
+      renderHeightmapOverlay();
+      updateExportLabel();
+    }
+  }
+
+  // Only meaningful when layer 2 is the height-map source: layer 2's export
+  // serves both "just transform" and "transform + compensate" use cases, so
+  // it needs a toggle. Layer 1 has no such ambiguity - its dedicated export
+  // button is only ever used to get a height-compensated file, so
+  // compensation is just always on there (see getHeightmapForExport).
+  function updateApplyExportVisibility() {
+    $('hm-apply-export-row').style.display = state.heightmap.sourceLayer === 2 ? '' : 'none';
   }
 
   function wireHeightmapUI() {
     const st = state.heightmap;
+
+    $('hm-apply-export').addEventListener('change', updateExportLabel);
+    updateApplyExportVisibility();
 
     $('hm-source-layer').addEventListener('change', e => {
       st.sourceLayer = parseInt(e.target.value, 10);
@@ -886,11 +1245,13 @@
       renderExclusionList();
       resetHeightmapPlan();
       updateHeightmapSelectionButtons();
+      updateApplyExportVisibility();
+      updateExportLabel();
     });
 
     $('btn-hm-detect-outline').addEventListener('click', () => {
       const shape = TC.heightmap.autoDetectOutline(getSourceEntities());
-      if (!shape) { alert('Не найдено ни одной замкнутой фигуры (окружность/замкнутая полилиния) на этом слое.'); return; }
+      if (!shape) { alert('На этом слое нет геометрии для определения контура.'); return; }
       st.outlineShape = shape;
       updateOutlineInfo();
       resetHeightmapPlan();
@@ -930,38 +1291,21 @@
       resetHeightmapPlan();
     });
 
-    $('hm-lock-xy').addEventListener('change', e => {
-      $('hm-step-y').disabled = e.target.checked;
-      if (e.target.checked) $('hm-step-y').value = $('hm-step-x').value;
-    });
-    $('hm-step-x').addEventListener('input', () => { if ($('hm-lock-xy').checked) $('hm-step-y').value = $('hm-step-x').value; });
+    $('hm-auto-move-first').addEventListener('change', updateFirstPointInfo);
 
     $('btn-hm-build-grid').addEventListener('click', () => {
-      if (!st.outlineShape) { alert('Сначала определите контур платы.'); return; }
-      const opts = {
-        stepX: Math.max(0.1, parseFloat($('hm-step-x').value) || 5),
-        stepY: Math.max(0.1, parseFloat($('hm-step-y').value) || 5),
-        lockXY: $('hm-lock-xy').checked,
-        margin: Math.max(0, parseFloat($('hm-margin').value) || 0),
-      };
-      const plan = TC.heightmap.planGrid(st.outlineShape, st.exclusions, opts);
-      const order = TC.heightmap.serpentineOrder(plan);
-      st.plan = plan;
+      const step = Math.max(0.1, parseFloat($('hm-step-x').value) || 5);
+      const margin = Math.max(0, parseFloat($('hm-margin').value) || 0);
+      const points = TC.heightmap.sampleAlongPath(getSourceEntities(), step, { holes: st.exclusions, margin });
+      const order = TC.heightmap.nearestNeighborOrderFromPoints(points);
+      st.step = step;
       st.order = order;
       st.liveSamples = [];
       st.samples = [];
-      const totalCells = plan.pointsX * plan.pointsY;
-      $('hm-grid-info').textContent =
-        `${plan.pointsX}×${plan.pointsY} точек (шаг ${plan.actualStepX.toFixed(3)}×${plan.actualStepY.toFixed(3)} мм), ` +
-        `к сканированию: ${order.length} из ${totalCells}`;
-      if (order.length) {
-        const t = getSourceTransform();
-        const first = t ? TC.geo.transformPoint(t, order[0].x, order[0].y) : { x: order[0].x, y: order[0].y };
-        $('hm-first-point-info').textContent =
-          `Первая точка (реальные координаты станка): X${first.x.toFixed(3)} Y${first.y.toFixed(3)} — подведите щуп джогом сюда перед стартом.`;
-      } else {
-        $('hm-first-point-info').textContent = 'Нет ни одной точки для сканирования — проверьте контур/исключения/отступ.';
-      }
+      $('hm-grid-info').textContent = order.length
+        ? `${order.length} точек вдоль реза (шаг ${step.toFixed(3)} мм ±15%)`
+        : 'Нет ни одной точки — на этом слое нет резов (G1/G2/G3)?';
+      updateFirstPointInfo();
       renderHeightmapOverlay();
       updateScanButtons();
     });
@@ -973,9 +1317,39 @@
     });
 
     $('btn-hm-download-map').addEventListener('click', () => {
-      if (!st.samples.length || !st.plan) return;
-      const xml = TC.heightmap.buildMapXml(st.samples, st.plan.pointsX, st.plan.pointsY);
+      if (!st.samples.length) return;
+      const step = st.step || 5;
+      const xs = st.samples.map(s => s.x), ys = st.samples.map(s => s.y);
+      const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
+      const sizeX = Math.max(2, Math.round(w / step) + 1);
+      const sizeY = Math.max(2, Math.round(h / step) + 1);
+      const xml = TC.heightmap.buildMapXml(st.samples, sizeX, sizeY);
       TC.heightmap.downloadMap(xml, 'heightmap.map');
+    });
+
+    // Layer 1 has no registration transform (it's usually the side you
+    // scan and mill directly, nothing to align to) - the layer-2 export
+    // button up top already applies the height map on top of its
+    // transform, this is the equivalent for layer 1: same compensation,
+    // transform simply omitted (null = identity, see gcode-writer.js).
+    $('btn-hm-export-layer1').addEventListener('click', () => {
+      const l1 = state.layers[1];
+      if (l1.kind !== 'gcode' || !l1.program) return;
+      const hm = getHeightmapForExport(1);
+      if (!hm) {
+        // Otherwise this silently downloads the file completely unchanged -
+        // TC.gcodeWriter.generate falls straight back to program.rawText
+        // when there's no transform and no heightmap, with no indication
+        // anything was skipped.
+        const reason = st.sourceLayer !== 1
+          ? 'источник карты высот сейчас — слой 2, а не слой 1 (переключите источник и пересканируйте)'
+          : 'нет замеров - сначала выполните скан';
+        alert('Карта высот НЕ будет применена (' + reason + ') - файл скачается без изменений. Отменено.');
+        return;
+      }
+      const baseName = (l1.fileName || 'layer1').replace(/\.[^.]+$/, '');
+      const text = TC.gcodeWriter.generate(l1.program, null, hm);
+      TC.gcodeWriter.download(text, baseName + '_heightmap.' + (l1.fileExt || 'nc'));
     });
 
     updateOutlineInfo();

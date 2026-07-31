@@ -65,24 +65,7 @@
           <option value="spiral">спираль</option>
         </select>
       </div>
-      <div class="hint">Спираль — один непрерывный проход (без подъёмов между кольцами); окружности — отдельные кольца (подъём+перенос+плунж каждое). Разная динамика станка. На спирали угол читается грубее — по целым виткам. Профиль (ниже) действует только в режиме «окружности».</div>
-    </fieldset>
-
-    <fieldset>
-      <legend>Профиль пути (тест 3, режим «окружности»)</legend>
-      <div class="row"><label>Форма</label>
-        <select id="prof_type">
-          <option value="circle">круг</option>
-          <option value="poly">N-угольник</option>
-          <option value="sine">синусоида по кругу</option>
-        </select>
-      </div>
-      <div class="row" data-prof="poly"><label>Число углов N</label><input type="number" id="prof_N" value="6" step="1" min="3"></div>
-      <div class="row" data-prof="poly"><label>Радиус скругл. углов</label><input type="number" id="prof_cr" value="0.5" step="0.1" min="0"></div>
-      <div class="row" data-prof="sine"><label>Периодов за оборот k</label><input type="number" id="prof_k" value="8" step="1" min="1"></div>
-      <div class="row" data-prof="sine"><label>Амплитуда, мм</label><input type="number" id="prof_amp" value="0.2" step="0.05"></div>
-      <div class="hint">Круг = N-угольник с большим N. Волнистость/углы показывают динамику по X/Y.</div>
-      <div class="hint warn" id="prof_warn" style="display:none"></div>
+      <div class="hint">Спираль — один непрерывный проход (без подъёмов между кольцами); окружности — отдельные кольца (подъём+перенос+плунж каждое). Разная динамика станка. На спирали угол читается грубее — по целым виткам.</div>
     </fieldset>
 
     <fieldset>
@@ -118,6 +101,20 @@
       <div class="row"><label>Мин. дорожка (изм.)</label><input type="number" id="t4_track" value="0.2" step="0.05"></div>
       <div class="row"><label>Kerf (изм.)</label><input type="number" id="t4_kerf" value="0.2" step="0.05"></div>
       <div class="hint">Шаг = дорожка + kerf (вычисляется). Проверка воспроизводимости.</div>
+      <div class="hint">Профиль пути ниже действует только в режиме «окружности» (см. «Движение»).</div>
+      <div class="row"><label>Форма</label>
+        <select id="prof_type">
+          <option value="circle">круг</option>
+          <option value="poly">N-угольник</option>
+          <option value="sine">синусоида по кругу</option>
+        </select>
+      </div>
+      <div class="row" data-prof="poly"><label>Число углов N</label><input type="number" id="prof_N" value="6" step="1" min="3"></div>
+      <div class="row" data-prof="poly"><label>Радиус скругл. углов</label><input type="number" id="prof_cr" value="0.5" step="0.1" min="0"></div>
+      <div class="row" data-prof="sine"><label>Периодов за оборот k</label><input type="number" id="prof_k" value="8" step="1" min="1"></div>
+      <div class="row" data-prof="sine"><label>Амплитуда, мм</label><input type="number" id="prof_amp" value="0.2" step="0.05"></div>
+      <div class="hint">Круг = N-угольник с большим N. Волнистость/углы показывают динамику по X/Y.</div>
+      <div class="hint warn" id="prof_warn" style="display:none"></div>
     </fieldset>
   </div>
 

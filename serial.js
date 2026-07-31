@@ -22,6 +22,14 @@ TC.serial = (function () {
   let pending = null; // { cmd, resolve, reject, lines, probe }
   let lineBuf = '';
   let lastStatus = null;
+  // When lastStatus was last refreshed - lets a caller that needs the machine's
+  // position *right now* (getCurrentWPos) tell a genuinely fresh report apart
+  // from a cached one the background poller happened to leave behind.
+  let lastStatusAt = 0;
+  // Grbl/grblHAL only include WCO in a status report occasionally (not every
+  // line), so it's cached separately from lastStatus rather than read off
+  // the latest report, which may simply not have one this time.
+  let lastWCO = null;
 
   function isSupported() { return typeof navigator !== 'undefined' && !!navigator.serial; }
 
@@ -35,7 +43,7 @@ TC.serial = (function () {
       const idx = p.indexOf(':');
       if (idx < 0) continue;
       const key = p.slice(0, idx), val = p.slice(idx + 1);
-      if (key === 'MPos' || key === 'WPos') {
+      if (key === 'MPos' || key === 'WPos' || key === 'WCO') {
         const [x, y, z] = val.split(',').map(Number);
         st[key] = { x, y, z };
       } else {
@@ -61,10 +69,16 @@ TC.serial = (function () {
 
     if (line[0] === '<' && line[line.length - 1] === '>') {
       lastStatus = parseStatus(line);
+      lastStatusAt = Date.now();
+      if (lastStatus.WCO) lastWCO = lastStatus.WCO;
       emit('status', lastStatus);
       return;
     }
     if (line.startsWith('[PRB:')) {
+      // Grbl/grblHAL always report PRB in machine coordinates (MPos),
+      // regardless of the $10 status report setting - see parseProbe below.
+      // Callers that need work coordinates (matching what reference points/
+      // the affine transform/exported G-code use) must convert via lastWCO.
       const probe = parseProbe(line);
       emit('probe', probe);
       if (pending) pending.probe = probe;
@@ -140,15 +154,33 @@ TC.serial = (function () {
   }
 
   function cleanup() {
-    port = null; writer = null; reader = null; pending = null; lastStatus = null; lineBuf = '';
+    port = null; writer = null; reader = null; readLoopPromise = null; pending = null; lastStatus = null; lastStatusAt = 0; lastWCO = null; lineBuf = '';
   }
 
   async function disconnect() {
     if (!port) return;
     closing = true;
     if (pending) { pending.reject(new Error('Порт отключён')); pending = null; }
+    const outputDone = port._outputDone;
+
+    // Releasing the writer's lock (the old code's approach) does NOT close
+    // the TextEncoderStream -> port.writable pipe - only writer.close() does,
+    // by ending the encoder's input so the pipe can finish and unlock
+    // port.writable. Skipping this left the pipe running forever, which kept
+    // port.writable locked so port.close() below silently failed (swallowed
+    // by its catch) - the OS COM port stayed held open until the whole page
+    // was torn down, which is exactly why only closing the tab freed it up
+    // for another app (e.g. ioSender) to reconnect.
+    try { if (writer) await writer.close(); } catch (e) {}
+    try { if (outputDone) await outputDone; } catch (e) {}
+
+    // Symmetric on the input side: cancel the reader, then wait for readLoop
+    // itself to finish (it releases the reader's lock and awaits its own
+    // pipeTo promise in its `finally`) so port.readable is unlocked too
+    // before we attempt port.close().
     try { if (reader) await reader.cancel(); } catch (e) {}
-    try { if (writer) { writer.releaseLock(); } } catch (e) {}
+    try { if (readLoopPromise) await readLoopPromise; } catch (e) {}
+
     try { await port.close(); } catch (e) {}
     cleanup();
     emit('disconnect', {});
@@ -197,6 +229,54 @@ TC.serial = (function () {
   function requestStatus() { return sendImmediate('?'); }
 
   function getLastStatus() { return lastStatus; }
+  function getWCO() { return lastWCO; }
+
+  // Grbl/grblHAL only emit the WCO: field on an occasional status report
+  // (not every one), so if the cache is still empty (e.g. right after
+  // connecting), poll a few times to give one a chance to show up rather
+  // than silently proceeding with no way to convert PRB's machine
+  // coordinates into work coordinates.
+  async function waitForWCO(timeoutMs) {
+    if (lastWCO) return lastWCO;
+    const start = Date.now();
+    const to = timeoutMs || 3000;
+    while (true) {
+      requestStatus();
+      await new Promise(r => setTimeout(r, 150));
+      if (lastWCO) return lastWCO;
+      if (Date.now() - start > to) throw new Error('Не удалось получить смещение рабочей системы координат (WCO) от станка');
+    }
+  }
+
+  // Current position in WORK coordinates - the same frame reference points/
+  // the affine transform/exported G-code all use. Prefers a status report
+  // that already carries WPos directly; falls back to MPos - WCO only if
+  // the firmware's $10 setting means status reports carry MPos instead.
+  //
+  // Always waits for a report that arrives *after* this call, never trusting
+  // whatever the background poller last left in the cache: the only caller
+  // that matters (the height-map probe's XY self-calibration - see runScan)
+  // needs where the machine is right now, and the UI's poll interval is 400ms
+  // - easily a whole rapid's worth of travel out of date. Returning that stale
+  // position silently baked a constant XY error into every probed sample,
+  // shifting the entire height map relative to the toolpath it compensates.
+  async function getCurrentWPos(timeoutMs) {
+    const start = Date.now();
+    const to = timeoutMs || 3000;
+    const since = lastStatusAt;
+    while (true) {
+      requestStatus();
+      await new Promise(r => setTimeout(r, 150));
+      if (lastStatusAt > since && lastStatus) {
+        if (lastStatus.WPos) return lastStatus.WPos;
+        if (lastStatus.MPos) {
+          const wco = await waitForWCO(Math.max(500, to - (Date.now() - start)));
+          return { x: lastStatus.MPos.x - wco.x, y: lastStatus.MPos.y - wco.y, z: lastStatus.MPos.z - wco.z };
+        }
+      }
+      if (Date.now() - start > to) throw new Error('Не удалось получить текущую позицию станка');
+    }
+  }
 
   async function waitIdle(timeoutMs) {
     const start = Date.now();
@@ -224,7 +304,7 @@ TC.serial = (function () {
   return {
     isSupported, connect, disconnect, send, sendImmediate, cancelPending,
     softReset, feedHold, cycleStart, requestStatus,
-    waitIdle, jog, getLastStatus,
+    waitIdle, jog, getLastStatus, getWCO, waitForWCO, getCurrentWPos,
     on, off,
     get connected() { return !!port; },
     get portInfo() { return port ? (port.getInfo ? port.getInfo() : {}) : null; },
