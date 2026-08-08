@@ -616,11 +616,14 @@ TC.heightmap = (function () {
     let wpos0 = null;
 
     let prevM = null;
-    let z0 = null; // captured from point 0's touch, as soon as it's known -
-                    // lets every raw entry (including the one handed to
-                    // onProgress for live-progress coloring) carry a
-                    // consistent relative `z`, same shape as the final
-                    // returned samples below.
+    let z0 = null; // the Z value subtracted from every touch's raw probe.z -
+                    // established right after point 0, as soon as it's known,
+                    // so every raw entry (including the one handed to
+                    // onProgress for live-progress coloring) already carries
+                    // its final `z`, same shape as the returned samples below.
+                    // Three different quantities depending on zeroZAtFirst /
+                    // keepZOrigin - see the point-0 assignment further down
+                    // for why each is correct for its own case.
     let offsetX = null, offsetY = null; // the XY calibration offset (see
                     // below) - computed right after point 0 rather than only
                     // at the very end, so a later missed point's synthetic
@@ -642,9 +645,11 @@ TC.heightmap = (function () {
       let missErr = null;
       try {
         if (idx === 0) {
-          // Point 0 becomes z0 - the zero-reference every other point's delta
-          // (and, via zeroZAtFirst, the machine's own Z=0) gets measured
-          // against - so it must be probed with at least as much accuracy as
+          // Point 0 becomes z0 - the reference every other point's delta gets
+          // measured against, be it "relative to this touch" (zeroZAtFirst,
+          // or the plain default), or "the machine-to-work Z offset measured
+          // at this touch" (keepZOrigin - see the idx===0 branch below) -
+          // either way it must be probed with at least as much accuracy as
           // every other point, never less. It used to always get a single
           // (coarse) touch regardless of the doubleTouch setting, while every
           // other point below could get the accurate coarse+fine treatment:
@@ -855,8 +860,61 @@ TC.heightmap = (function () {
       if (idx === 0 && params.zeroZAtFirst) await serial.send('G92 Z0');
 
       if (idx === 0) {
-        z0 = probeRes.probe.z;
-        // The calibration offset: however [PRB:] frames its XY, point 0's
+        if (params.zeroZAtFirst) {
+          // G92 above just made this exact touch the new WCS Z=0, so a
+          // z0-relative delta already matches that datum: for any later
+          // touch, its true post-G92 WPos.z works out to raw MPos.z minus
+          // this point's raw MPos.z (G92 defines the new WCO as whatever
+          // MPos was at the instant it ran, which is z0 here) - i.e. exactly
+          // `probe.z - z0` below. This is the only case where forcing point
+          // 0's own delta to 0 is correct - it's what the datum-setting
+          // motion just did on the real machine.
+          z0 = probeRes.probe.z;
+        } else if (params.keepZOrigin) {
+          // Opt-in alternative to the plain self-relative default just below:
+          // keep the operator's existing WCS Z=0 authoritative instead of
+          // re-zeroing to this touch - e.g. it was deliberately pre-set (on
+          // this machine, in some other tool) so two independent height-map
+          // scans land on one shared absolute datum. [PRB:] always reports in
+          // raw MACHINE coordinates, never work coordinates (see serial.js) -
+          // so point 0's raw probe.z alone carries no relation to that datum,
+          // and self-relative zeroing (the plain-default formula below) would
+          // silently discard it, replacing it with an arbitrary "relative to
+          // whichever point got probed first" datum instead - the exact
+          // symptom of two DIFFERENT physical zero points making otherwise-
+          // matching scans disagree by one flat, board-wide offset.
+          //
+          // Recover the true machine-to-work Z offset empirically instead:
+          // the machine hasn't moved since this touch, so a live WPos read
+          // right now is a second, independent reading of the identical
+          // physical point PRB just reported - the same "didn't move" trick
+          // offsetX/offsetY use below, just anchored on "hasn't moved *yet*"
+          // rather than "never moved" (Z necessarily changes during its own
+          // probe, unlike X/Y, so that variant of the trick isn't available
+          // here). This deliberately avoids trusting the firmware's own WCO
+          // report to be fresh or even present - see serial.js's note on why
+          // that shortcut was abandoned for X/Y after it silently shifted
+          // whole scans under some setups.
+          //
+          // Never used by remeasureSelectedPoints (app.js), which forces this
+          // option off along with zeroZAtFirst: its rebase math hard-depends
+          // on the plain-default formula below making the re-measured
+          // subset's own point 0 read exactly z=0, then shifts the whole
+          // subset by the original scan's already-correct sample at that same
+          // spot - an absolute WCS z0 here would break that by however much
+          // this touch's true height differs from zero.
+          const wposAtTouch = await serial.getCurrentWPos();
+          z0 = probeRes.probe.z - wposAtTouch.z;
+        } else {
+          // Plain default: self-relative to this scan's own point 0, same as
+          // this codebase always did before keepZOrigin existed. Whatever WCS
+          // Z=0 was in effect before the scan is irrelevant here - only the
+          // *shape* of the board matters for compensation, not any absolute
+          // datum - which is exactly right unless something outside this scan
+          // (another tool's scan, a fixed reference) needs to agree with it.
+          z0 = probeRes.probe.z;
+        }
+        // The XY calibration offset: however [PRB:] frames its XY, point 0's
         // must equal wpos0 (see comment above) - subtracting this same
         // constant from every sample (real or a later missed-point stand-in)
         // brings the whole set into work coordinates. Computed here, right

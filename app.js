@@ -928,6 +928,7 @@
     state.heightmap.samples = [];
     state.heightmap.selected.clear();
     $('btn-hm-download-map').disabled = true;
+    $('btn-hm-rebase-zero').disabled = true;
     $('hm-grid-info').textContent = '';
     $('hm-first-point-info').textContent = 'Перед стартом подведите щуп джогом точно над первой точкой сетки на небольшой безопасной высоте.';
     $('hm-progress').textContent = '';
@@ -972,6 +973,15 @@
     $('hm-first-point-info').textContent = $('hm-auto-move-first').checked
       ? `Первая точка (реальные координаты станка): X${first.x.toFixed(3)} Y${first.y.toFixed(3)} — станок подъедет сюда автоматически перед стартом.`
       : `Первая точка (реальные координаты станка): X${first.x.toFixed(3)} Y${first.y.toFixed(3)} — подведите щуп джогом сюда перед стартом.`;
+  }
+
+  // "сохранить существующий ноль Z" is meaningless once "обнулить Z" is on
+  // (G92 there redefines the datum at point 0 regardless), so grey it out
+  // instead of leaving two checkboxes that silently fight over the same z0.
+  function updateKeepZOriginState() {
+    const zeroing = $('hm-zero-z').checked;
+    $('hm-keep-z-origin').disabled = zeroing;
+    if (zeroing) $('hm-keep-z-origin').checked = false;
   }
 
   // ---------------- heightmap point selection / re-measure ----------------
@@ -1077,6 +1087,7 @@
       probeFeed: parseFloat($('hm-probe-feed').value) || 60,
       doubleTouch: $('hm-double-touch').checked,
       zeroZAtFirst: $('hm-zero-z').checked,
+      keepZOrigin: $('hm-keep-z-origin').checked,
       autoMoveToFirst: $('hm-auto-move-first').checked,
       ignoreMisses: $('hm-ignore-misses').checked,
       // A path-sampled/nearest-neighbour move between adjacent points is
@@ -1099,8 +1110,27 @@
     const st = state.heightmap;
     if (st.sourceLayer !== forLayer || !st.samples.length) return null;
     if (st.sourceLayer === 2 && !$('hm-apply-export').checked) return null;
+    // Re-derive each sample's real/work XY from its transform-independent
+    // nomX/nomY through the transform that's active RIGHT NOW, instead of
+    // trusting the x/y stored on the sample (computed once, from whatever
+    // transform was active back when the scan ran). Ref points/the transform
+    // can legitimately be recomputed after a scan (a re-measurement, a fixed
+    // typo, a completely different registration) without anyone re-scanning
+    // the board - state.layers[2].transform has no memory of what it was at
+    // scan time, so nothing else could catch that drift. Skipping this once
+    // silently sent gcode-writer.js's compensation lookups to the wrong
+    // physical spot on the board - it queries every point through the SAME
+    // "current transform" tp() the exported G-code XY itself uses, so any
+    // mismatch between that and the samples' own frame reads as bogus,
+    // sometimes even out-of-range Z corrections, not a shifted-but-plausible
+    // map. See getSourceTransform() - layer 1 scans always used transform via
+    // `null` (no registration transform exists for that layer, unaffected).
+    const t = getSourceTransform();
+    const samples = t
+      ? st.samples.map(s => { const p = TC.geo.transformPoint(t, s.nomX, s.nomY); return { ...s, x: p.x, y: p.y }; })
+      : st.samples;
     return {
-      interpolate: TC.heightmap.makeInterpolator(st.samples),
+      interpolate: TC.heightmap.makeInterpolator(samples),
       maxSegmentLength: st.step || 5,
     };
   }
@@ -1140,6 +1170,7 @@
       st.samples = samples;
       $('hm-progress').textContent = `Готово: измерено ${samples.length} точек` + (missCount ? `, промахов: ${missCount} (высота приравнена к соседней)` : '');
       $('btn-hm-download-map').disabled = false;
+      $('btn-hm-rebase-zero').disabled = false;
     } catch (err) {
       $('hm-progress').textContent = 'Остановлено: ' + err.message;
     } finally {
@@ -1185,10 +1216,11 @@
     st.scanning = true;
     updateScanButtons();
     $('hm-progress').textContent = 'Перемер точек...';
-    // Never re-zero Z during a re-measure, regardless of the scan-params
-    // checkbox - it must stay anchored to the original scan's z0 (that's
-    // exactly what the rebase below relies on).
-    const params = { ...readScanParams(), autoMoveToFirst: true, zeroZAtFirst: false };
+    // Never re-zero Z, and never keep an absolute WCS origin, during a
+    // re-measure, regardless of either scan-params checkbox - it must stay
+    // self-relative to the re-measured subset's own point 0 (that's exactly
+    // what the rebase below relies on: newSamples[0].z === 0).
+    const params = { ...readScanParams(), autoMoveToFirst: true, zeroZAtFirst: false, keepZOrigin: false };
     try {
       let missCount = 0;
       const newSamples = await TC.heightmap.runScan(TC.serial, subset, transform, params, {
@@ -1220,6 +1252,35 @@
       renderHeightmapOverlay();
       updateExportLabel();
     }
+  }
+
+  // Shifts every in-memory sample by a constant so the scan's own first grid
+  // point reads exactly Z=0 - a manual correction for when that point came
+  // out non-zero despite "обнулить Z"/zeroZAtFirst having been ticked during
+  // the scan (should have forced it via G92 on the real machine; if it didn't
+  // land at 0 here, something desynced the two after the fact).
+  //
+  // Deliberately edits st.samples/st.liveSamples directly, NOT the downloaded
+  // .map file: buildMapXml's file is only ever a snapshot for viewing in
+  // ioSender (see the hint text next to that button) - gcode-writer.js's
+  // actual compensation reads getHeightmapForExport(), which reads these
+  // exact fields. A shift applied only to an already-downloaded .map file
+  // would fix nothing here; this is the one place that actually matters.
+  function rebaseHeightmapToFirstPoint() {
+    const st = state.heightmap;
+    if (!st.samples.length || !st.order.length) return;
+    const key = (x, y) => x.toFixed(6) + ',' + y.toFixed(6);
+    const first = st.order[0];
+    const ref = st.samples.find(s => key(s.nomX, s.nomY) === key(first.x, first.y));
+    if (!ref) { alert('Не найден замер для первой точки сетки.'); return; }
+    if (Math.abs(ref.z) < 1e-6) { alert('Первая точка уже на нуле (Z=0) - править нечего.'); return; }
+    const shift = ref.z;
+    if (!confirm(`Первая точка сейчас Z=${shift.toFixed(4)}. Сдвинуть всю карту (${st.samples.length} точек) на ${(-shift).toFixed(4)} мм, чтобы она стала Z=0?`)) return;
+    st.samples = st.samples.map(s => ({ ...s, z: s.z - shift }));
+    st.liveSamples = st.liveSamples.map(s => ({ ...s, z: s.z - shift }));
+    renderHeightmapOverlay();
+    updateExportLabel();
+    $('hm-progress').textContent = `Карта сдвинута на ${(-shift).toFixed(4)} мм - первая точка теперь Z=0.`;
   }
 
   // Only meaningful when layer 2 is the height-map source: layer 2's export
@@ -1292,6 +1353,8 @@
     });
 
     $('hm-auto-move-first').addEventListener('change', updateFirstPointInfo);
+    $('hm-zero-z').addEventListener('change', updateKeepZOriginState);
+    updateKeepZOriginState();
 
     $('btn-hm-build-grid').addEventListener('click', () => {
       const step = Math.max(0.1, parseFloat($('hm-step-x').value) || 5);
@@ -1326,6 +1389,8 @@
       const xml = TC.heightmap.buildMapXml(st.samples, sizeX, sizeY);
       TC.heightmap.downloadMap(xml, 'heightmap.map');
     });
+
+    $('btn-hm-rebase-zero').addEventListener('click', rebaseHeightmapToFirstPoint);
 
     // Layer 1 has no registration transform (it's usually the side you
     // scan and mill directly, nothing to align to) - the layer-2 export
